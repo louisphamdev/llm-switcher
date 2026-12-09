@@ -21,7 +21,8 @@ import {
   suggestedRcFiles, auditRunningProcesses
 } from './shim.mjs';
 import {
-  serviceEnv, systemdUnit, launchdPlist, scheduledTaskXml, decodeConsoleText, portFromServiceText, autoupdateFromServiceText, writeServiceFile
+  serviceEnv, systemdUnit, launchdPlist, scheduledTaskXml, decodeConsoleText, portFromServiceText, autoupdateFromServiceText, writeServiceFile,
+  serviceRunsAtNormalPriority, stableNodeBin
 } from './service.mjs';
 
 const proxyScript = path.join(ROOT_DIR, 'proxy.mjs');
@@ -735,7 +736,7 @@ function serviceStop(kind) {
 
 // Writes the service for `port` and (re)starts it, so a running unit picks up the new command line.
 function installService(port, { autoupdate = true } = {}) {
-  const nodeBin = process.execPath;
+  const nodeBin = stableNodeBin(process.execPath);
   const env = serviceEnv();
   if (process.platform === 'win32') {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-switcher-task-'));
@@ -787,7 +788,16 @@ async function manageService(action) {
 
   if (action === 'install') {
     const autoupdate = !process.argv.includes('--no-autoupdate');
-    if (!installService(port, { autoupdate })) process.exit(1);
+    // The interceptor runs detached, so it outlives the old gateway and the new one would keep it, with
+    // the priority of the old service. Stopped here, the new gateway starts it under the new service.
+    const cfg = loadConfig() || config;
+    const hadInterceptor = Boolean(computeLaunchState(cfg, port).blindfold);
+    if (hadInterceptor) await stopRecordedBlindfold().catch(() => {});
+    if (!installService(port, { autoupdate })) {
+      // The old gateway may still run: it gets its interceptor back, or Codex reaches no host.
+      if (hadInterceptor) await syncOrStopBlindfold(port, cfg).catch(() => {});
+      process.exit(1);
+    }
     return;
   }
 
@@ -1005,6 +1015,12 @@ async function runDoctor() {
     console.log(`[PASS] Gateway service is RUNNING on http://127.0.0.1:${port}`);
   } else {
     warn(`[WARN] Gateway service is STOPPED on port ${port}. Run 'switch on' to activate.`);
+  }
+  // A service from an older release lets the OS throttle the gateway, and every client stalls with it.
+  const svc = serviceForPort(port);
+  const svcText = svc ? serviceText(svc) : null;
+  if (svcText !== null && !serviceRunsAtNormalPriority(svcText)) {
+    warn(`[WARN] The ${svc} service runs the gateway at low priority: under CPU load every client can stall. Run 'switch service install' again.`);
   }
 
   // 2. Check which profiles the targets point to

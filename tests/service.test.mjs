@@ -8,7 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
-  systemdUnit, launchdPlist, scheduledTaskXml, portFromServiceText, autoupdateFromServiceText, decodeConsoleText, serviceEnv, writeServiceFile
+  systemdUnit, launchdPlist, scheduledTaskXml, portFromServiceText, autoupdateFromServiceText, decodeConsoleText, serviceEnv, writeServiceFile,
+  serviceRunsAtNormalPriority, stableNodeBin
 } from '../service.mjs';
 
 const HAS_XMLLINT = (() => { try { execFileSync('xmllint', ['--version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
@@ -96,4 +97,43 @@ test('writeServiceFile keeps a hand-edited definition as .bak before it replaces
   assert.equal(writeServiceFile(file, 'two'), `${file}.bak`);
   assert.equal(fs.readFileSync(`${file}.bak`, 'utf8'), 'hand edit');
   assert.equal(fs.readFileSync(file, 'utf8'), 'two');
+});
+
+// Every client goes through the gateway, so a throttled gateway stalls all of them when the CPU is busy.
+// launchd throttles CPU and I/O of a job with no ProcessType; Task Scheduler defaults to priority 7
+// (below-normal CPU, low I/O and low memory priority).
+test('the launchd job and the scheduled task run the gateway at normal priority', () => {
+  assert.match(plist(), /<key>ProcessType<\/key>\s*<string>Interactive<\/string>/);
+  assert.match(taskXml(), /<Settings>[\s\S]*<Priority>4<\/Priority>[\s\S]*<\/Settings>/);
+  for (const text of [plist(), taskXml(), systemdUnit({ nodeBin: '/n', script: '/p', port: 1 })]) {
+    assert.equal(serviceRunsAtNormalPriority(text), true);
+  }
+});
+
+// `switch doctor` tells a person with a service from an older release to install it again.
+test('a definition from an older release is reported as throttled', () => {
+  const oldPlist = plist().replace(/\s*<key>ProcessType<\/key>\s*<string>Interactive<\/string>/, '');
+  const oldTask = taskXml().replace(/\s*<Priority>4<\/Priority>/, '');
+  assert.equal(serviceRunsAtNormalPriority(oldPlist), false);
+  assert.equal(serviceRunsAtNormalPriority(oldTask), false);
+  assert.equal(serviceRunsAtNormalPriority(taskXml().replace('<Priority>4</Priority>', '<Priority>7</Priority>')), false);
+  assert.equal(serviceRunsAtNormalPriority(plist().replace('<string>Interactive</string>', '<string>Background</string>')), false);
+});
+
+// process.execPath of a Homebrew node is its Cellar path, which `brew upgrade node` deletes. The
+// service then fails to start at the next logon. The formula's opt link stays.
+test('a Homebrew node is written as its stable opt link, not the versioned Cellar path', () => {
+  const cellar = '/opt/homebrew/Cellar/node/25.1.0/bin/node';
+  const links = { '/opt/homebrew/opt/node/bin/node': cellar, '/opt/homebrew/bin/node': cellar };
+  const realpath = (p) => { if (p in links) return links[p]; if (p === cellar) return cellar; throw new Error('ENOENT'); };
+  assert.equal(stableNodeBin(cellar, realpath), '/opt/homebrew/opt/node/bin/node');
+  // A versioned formula keeps its own link: node@22 must not become whatever `node` is.
+  const v22 = '/usr/local/Cellar/node@22/22.11.0/bin/node';
+  const rp22 = (p) => ({ [v22]: v22, '/usr/local/opt/node@22/bin/node': v22, '/usr/local/bin/node': '/elsewhere/node' })[p] ?? (() => { throw new Error('ENOENT'); })();
+  assert.equal(stableNodeBin(v22, rp22), '/usr/local/opt/node@22/bin/node');
+  // A link that points at another node is not used; neither is a path outside a Cellar.
+  const other = (p) => (p === cellar ? cellar : '/opt/homebrew/Cellar/node/26.0.0/bin/node');
+  assert.equal(stableNodeBin(cellar, other), cellar);
+  assert.equal(stableNodeBin('/usr/local/bin/node', realpath), '/usr/local/bin/node');
+  assert.equal(stableNodeBin('C:\\Program Files\\nodejs\\node.exe', realpath), 'C:\\Program Files\\nodejs\\node.exe');
 });

@@ -1,5 +1,12 @@
 # Changelog — LLM Switcher
 
+## Release 1.6.23 — 2026-12-09
+
+- **The service no longer lets the OS throttle the gateway.** Under heavy CPU load the gateway on macOS stopped answering in time: upstream calls hit their timeouts and clients closed their connections, although the process never crashed. launchd throttles the CPU and I/O of a job with no `ProcessType`, and the plist set none. The plist now sets `ProcessType` to `Interactive`. The Windows task had the Task Scheduler default priority 7 (below-normal CPU, low I/O and memory priority); it now sets priority 4. A systemd unit was not throttled and is unchanged.
+- **`switch doctor` finds a service from an older release.** It warns when the installed plist or task still runs the gateway at low priority. Run `switch service install` again to fix it.
+- **A reinstall restarts the Codex interceptor.** The interceptor runs detached, so it outlived the old gateway and kept the old priority. `switch service install` now stops it first, and the new gateway starts it under the new service. If the install fails, the running gateway gets its interceptor back.
+- **A Homebrew node survives `brew upgrade`.** The service recorded the versioned `Cellar` path of node, which an upgrade deletes. It now records the formula's `opt` link when that link resolves to the same binary.
+
 ## Release 1.6.22 — 2026-11-27
 
 - **A safety stop is incomplete, never a completed answer.** Anthropic `refusal` and the other safety stop reasons now map to `content_filter`. Responses streams and non-stream answers carry `incomplete_details.reason: "content_filter"`, chat carries `finish_reason: "content_filter"`, and the Anthropic side carries `stop_reason: "refusal"`. A tool call with cut JSON is not emitted as `output_item.done`, so Codex cannot run it.

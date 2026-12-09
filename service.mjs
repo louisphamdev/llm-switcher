@@ -29,6 +29,8 @@ WantedBy=default.target
 `;
 }
 
+// Every client waits on the gateway, so it must not be throttled when the CPU is busy. launchd throttles
+// the CPU and I/O of a job with no ProcessType; Interactive removes those limits, as for an app.
 export function launchdPlist({ nodeBin, script, port, logPath, env = [], autoupdate = false }) {
   const envBlock = env.length
     ? `  <key>EnvironmentVariables</key>
@@ -58,6 +60,8 @@ ${envBlock}  <key>StandardOutPath</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
 </dict>
 </plist>
 `;
@@ -68,6 +72,7 @@ ${envBlock}  <key>StandardOutPath</key>
 // default; PT0S removes that limit.
 // node.exe is a console program: started directly at logon it opens a terminal window, and closing that
 // window stops the gateway. conhost --headless gives it a console that nobody sees.
+// The default task priority 7 is below-normal CPU with low I/O and memory priority; 4 is normal.
 export function scheduledTaskXml({ nodeBin, script, port, userId, autoupdate = false, systemRoot = process.env.SystemRoot || 'C:\\Windows' }) {
   const conhost = path.win32.join(systemRoot, 'System32', 'conhost.exe');
   const args = `--headless "${nodeBin}" "${script}" --port ${port}${autoupdate ? ' --autoupdate' : ''}`;
@@ -94,6 +99,7 @@ export function scheduledTaskXml({ nodeBin, script, port, userId, autoupdate = f
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author">
@@ -122,6 +128,33 @@ export function portFromServiceText(text) {
 
 export function autoupdateFromServiceText(text) {
   return /--autoupdate\b/.test(String(text));
+}
+
+// process.execPath of a Homebrew node is the versioned Cellar path, which `brew upgrade` deletes, and the
+// service then no longer starts. The formula's opt link survives upgrades and keeps the same formula.
+/** The node path a service definition should name: the opt link when it resolves to the same binary. */
+export function stableNodeBin(nodeBin, realpath = fs.realpathSync) {
+  const m = /^(.*)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/.exec(String(nodeBin));
+  if (!m) return nodeBin;
+  const link = `${m[1]}/opt/${m[2]}/bin/node`;
+  try {
+    return realpath(link) === realpath(nodeBin) ? link : nodeBin;
+  } catch {
+    return nodeBin;
+  }
+}
+
+// A launchd job with no ProcessType gets its CPU and I/O throttled, and a scheduled task defaults to
+// priority 7 (below-normal CPU, low I/O and memory priority). systemd starts a unit unthrottled.
+/** Whether a service definition lets the gateway run at normal priority. */
+export function serviceRunsAtNormalPriority(text) {
+  const t = String(text);
+  if (t.includes('<plist')) return /<key>ProcessType<\/key>\s*<string>Interactive<\/string>/.test(t);
+  if (t.includes('<Task')) {
+    const p = parseInt(/<Priority>(\d+)<\/Priority>/.exec(t)?.[1], 10);
+    return Number.isInteger(p) && p <= 6;
+  }
+  return true;
 }
 
 /** Writes a service definition. Returns the backup path when it replaced different content. */
