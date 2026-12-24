@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -72,6 +73,81 @@ test('scope separates sessions, callers, profiles, models, system prompts, tools
   assert.ok(others.every(key => key !== base));
   assert.match(base, /^[a-f0-9]{64}$/);
   assert.equal(keyFor(body, { headers: {} }), '');
+});
+
+// Fields as Claude Code 2.1.357 sends them to api.anthropic.com (through Blindfold): cch changes on every request.
+const billing = (cch, promptId, turn) => 'x-anthropic-billing-header: cc_version=2.1.357.9b1; cc_entrypoint=sdk-cli; ' +
+  `cch=${cch}; cc_prompt_id=${promptId}; cc_turn_origin=sdk; cc_prompt_index=0; cc_turn_index=${turn};`;
+
+test('the per-request billing line does not change the key, the rest of the system prompt does', () => {
+  const body = fixture();
+  const blocks = line => [{ type: 'text', text: line }, { type: 'text', text: 'You are Claude Code.', cache_control: { type: 'ephemeral' } }];
+  const first = keyFor({ ...body, system: blocks(billing('06533', 'f58b1c59-8130-447e-8b0c-3617faf84f3e', 1)) });
+  assert.equal(keyFor({ ...body, system: blocks(billing('af712', '0c4e2a10-1111-4222-8333-444455556666', 2)) }), first);
+  assert.equal(keyFor({ ...body, system: [blocks('')[1]] }), first);
+  assert.notEqual(keyFor({ ...body, system: [blocks('')[0], { type: 'text', text: 'You are a subagent.' }] }), first);
+  const text = cch => `${billing(cch, 'p', 1)}\nBe concise`;
+  assert.equal(keyFor({ ...body, system: text('06533') }), keyFor({ ...body, system: text('af712') }));
+  assert.equal(keyFor({ ...body, system: text('06533') }), keyFor(body));
+});
+
+// Counts the synchronous reads a call makes. The cache uses the default fs export, so this sees every one.
+function countSyncReads(fn) {
+  const counts = { readdirSync: 0, readFileSync: 0 };
+  const originals = {};
+  for (const name of Object.keys(counts)) {
+    originals[name] = fs[name];
+    fs[name] = (...args) => { counts[name]++; return originals[name](...args); };
+  }
+  try { fn(); } finally { Object.assign(fs, originals); }
+  return counts;
+}
+
+function seedRecords(dir, count, seenAt) {
+  const cacheDir = path.join(dir, 'idle-compact'); fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+  const keys = [];
+  for (let i = 0; i < count; i++) {
+    const key = crypto.createHash('sha256').update(`seed-${i}`).digest('hex'); keys.push(key);
+    fs.writeFileSync(path.join(cacheDir, `${key}.json`), JSON.stringify({ version: 1, key, seenAt: seenAt(i) }));
+  }
+  return keys;
+}
+
+test('a request never scans the other records: the prune runs in the background, once per interval', async t => {
+  const { cache, dir } = cacheFixture(t, { maxRecords: 1000 });
+  seedRecords(dir, 300, () => 100000000);
+  const p = policy(); const body = fixture();
+  const first = countSyncReads(() => cache.visit(keyFor(body), body.messages, p));
+  assert.deepEqual(first, { readdirSync: 0, readFileSync: 0 });
+  assert.ok(cache.pruning, 'the first save starts a background prune');
+  await cache.pruning;
+  const second = countSyncReads(() => cache.visit(keyFor(body, req('two')), body.messages, p));
+  assert.deepEqual(second, { readdirSync: 0, readFileSync: 0 });
+  assert.equal(cache.pruning, null, 'no second prune inside the interval');
+  assert.equal(fs.readdirSync(path.join(dir, 'idle-compact')).length, 302);
+});
+
+test('the background prune keeps a record that a request refreshed while the scan was reading it', async t => {
+  const { cache, dir, advance } = cacheFixture(t);
+  const p = policy();
+  const [key] = seedRecords(dir, 1, () => 100000000);
+  advance(p.sessionLookbackHours * 3600000 + 1);
+  const readFile = fs.promises.readFile;
+  fs.promises.readFile = async (...args) => {
+    const stale = await readFile(...args);
+    cache.save({ version: 1, key, seenAt: cache.now() }, p);
+    return stale;
+  };
+  try { await cache.prune(p); } finally { fs.promises.readFile = readFile; }
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'idle-compact', `${key}.json`))).seenAt, cache.now());
+});
+
+test('the background prune removes the least recently seen records above the record limit', async t => {
+  const { cache, dir } = cacheFixture(t, { maxRecords: 5 });
+  const keys = seedRecords(dir, 8, i => 100000000 - 1000 + i);
+  await cache.prune(policy());
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'idle-compact')).sort(), keys.slice(3).map(k => `${k}.json`).sort());
+  assert.equal(new IdlePrefixCache(dir).maxRecords, 256, 'the limit both READMEs state');
 });
 
 test('actual parsed assistant tool call keeps its accompanying decision text', () => {
@@ -230,7 +306,7 @@ test('cache expires by configured lookback and never touches Claude transcripts 
   for (let i = 0; i < 8; i++) { advance(1); cache.create(keyFor(body, req(`session-${i}`)), body.messages, compacted.prefixCount, compacted.replacement, p); }
   assert.equal(fs.readdirSync(path.join(dir, 'idle-compact')).length, 8);
   advance(p.sessionLookbackHours * 3600000 + 1);
-  cache.prune(p);
+  await cache.prune(p);
   assert.equal(fs.readdirSync(path.join(dir, 'idle-compact')).length, 0);
   files.forEach((file, i) => assert.deepEqual(fs.readFileSync(path.join(clientDir, file)), before[i]));
 });

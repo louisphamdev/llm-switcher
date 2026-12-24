@@ -1,5 +1,11 @@
 # Changelog — LLM Switcher
 
+## Release 1.6.24 — 2026-12-24
+
+- **Idle compaction no longer blocks the gateway.** Each request with a session id wrote its cache record and then read and parsed every record in `STATE_DIR/idle-compact` synchronously. With 14,000 records one request blocked the event loop for 0.6 s on Linux and 5 to 7 s on Windows, and the dashboard and MCP tools reported the gateway as unreachable. The scan now runs in the background with asynchronous reads, at most once in 10 minutes and never twice at a time. A request does 0 directory reads. With 14,000 records a request takes at most 10 ms, and the worst event-loop delay during the background scan is 45 ms.
+- **The cache keeps at most 256 records again.** The README stated this limit, but the file cache of 1.6.x did not apply it. The scan removes the least recently seen records above the limit. Before it removes a record, it reads that record again, so a session that a request refreshed during the scan keeps its record.
+- **A Claude Code session through Blindfold keeps one cache record.** When Claude Code talks to `api.anthropic.com`, the `x-anthropic-billing-header` line of its system prompt carries `cch`, `cc_prompt_id` and turn counters, and `cch` changes on every request. The cache key included that line, so each request made a new record and idle compaction never started. The key now ignores that line. Claude Code 2.1.357 through Blindfold: 2 requests of one session made 2 records before and 1 record after.
+
 ## Release 1.6.23 — 2026-12-09
 
 - **The service no longer lets the OS throttle the gateway.** Under heavy CPU load the gateway on macOS stopped answering in time: upstream calls hit their timeouts and clients closed their connections, although the process never crashed. launchd throttles the CPU and I/O of a job with no `ProcessType`, and the plist set none. The plist now sets `ProcessType` to `Interactive`. The Windows task had the Task Scheduler default priority 7 (below-normal CPU, low I/O and memory priority); it now sets priority 4. A systemd unit was not throttled and is unchanged.

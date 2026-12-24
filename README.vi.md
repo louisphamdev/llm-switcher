@@ -581,7 +581,8 @@ không mất các turn xuất hiện trong lúc chờ. Model summary được ma
 Phải có định danh phiên rõ ràng: header/metadata phiên Claude, hoặc session, thread hay prompt
 cache key của Codex. Request không có định danh giữ nguyên; cùng câu mở đầu không được coi là
 cùng phiên. Phạm vi cache gồm client, digest credential của caller, profile, model, system/tool
-và policy nén. Lịch sử tool không được hỗ trợ hoặc sai cặp giữ nguyên; cache lỗi cũng gửi nguyên
+và policy nén. Dòng `x-anthropic-billing-header` đầu system prompt không thuộc phạm vi: Claude Code
+đổi dòng này ở mỗi request. Lịch sử tool không được hỗ trợ hoặc sai cặp giữ nguyên; cache lỗi cũng gửi nguyên
 request gốc.
 
 Dashboard và `/api/idle-compact` dùng cùng cấu hình với CLI. Các field được nhận: `enabled`,
@@ -589,7 +590,8 @@ Dashboard và `/api/idle-compact` dùng cùng cấu hình với CLI. Các field 
 `sessionLookbackHours`. API trả HTTP 400 cho field lạ hoặc ngân sách không hợp lệ.
 Các phạm vi/mặc định còn lại: `keepRecent` 1–100 (6), `userChars` 128–24000 (3000),
 `summaryMaxChars` 256–128000 (24000), `sessionLookbackHours` 1–168 (72).
-Cache riêng giữ tối đa 256 record, hết hạn theo thời gian đã cấu hình. Một khoảng nghỉ mới có
+Cache riêng giữ tối đa 256 record, hết hạn theo thời gian đã cấu hình. Việc dọn record cũ chạy
+nền, tối đa một lần mỗi 10 phút; request không chờ việc này. Một khoảng nghỉ mới có
 thể nén prefix lớn hơn; các turn liên tiếp dùng lại prefix ổn định. Codex tự quản lý native compaction.
 
 Khi dùng intact, profile cần API key intact được cấp quyền. User-Agent chỉ chọn đường protocol

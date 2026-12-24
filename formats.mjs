@@ -1897,7 +1897,7 @@ function toGeminiSchema(schema, root, seen) {
 // Claude Code injects an `x-anthropic-billing-header: ...` line at the top of system. Google Antigravity
 // answers that line with a bogus 429 RESOURCE_EXHAUSTED even when quota remains, so strip it only when the target model is antigravity
 // (`ag/...`). 9Router's Claude provider still needs the header, so keep it for all other models.
-const BILLING_HEADER_RE = /^x-anthropic-billing-header:[^\n]*(?:\r?\n)*/i;
+export const BILLING_HEADER_RE = /^x-anthropic-billing-header:[^\n]*(?:\r?\n)*/i;
 
 function isAntigravityModel(model) {
   return /^(ag|antigravity)\//i.test(String(model || ''));

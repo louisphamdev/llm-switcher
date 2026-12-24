@@ -3,13 +3,28 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { conversationKey } from './idlecompact.mjs';
+import { BILLING_HEADER_RE } from './formats.mjs';
 
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
 const VERSION = 1;
+// The prune reads every record, so it runs off the request path, at most once per interval.
+const PRUNE_EVERY_MS = 10 * 60 * 1000;
+const PRUNE_BATCH = 64;
+const MAX_RECORDS = 256;
 
 export function policyFingerprint(policy) {
   return digest(policy);
+}
+
+// Claude Code that talks to api.anthropic.com (through Blindfold) puts cch, cc_prompt_id and turn
+// counters in this line, and cch changes on every request. Keyed raw, no record is ever found again.
+function stableSystem(system) {
+  if (typeof system === 'string') return system.replace(BILLING_HEADER_RE, '');
+  if (!Array.isArray(system)) return system;
+  return system.map(block => block?.type === 'text' && typeof block.text === 'string'
+    ? { ...block, text: block.text.replace(BILLING_HEADER_RE, '') } : block)
+    .filter(block => !(block?.type === 'text' && block.text === '' && !block.cache_control));
 }
 
 export function compactCacheKey(clientFormat, req, payload, ir, profile, profileKey, policy) {
@@ -19,7 +34,7 @@ export function compactCacheKey(clientFormat, req, payload, ir, profile, profile
   return digest({ clientFormat, session, profileKey, profile,
     principal: [req?.headers?.authorization || '', req?.headers?.['x-api-key'] || '',
       req?.headers?.['x-llm-switcher-token'] || ''],
-    context: { model: payload.model, system: payload.system, instructions: payload.instructions,
+    context: { model: payload.model, system: stableSystem(payload.system), instructions: payload.instructions,
       tools: payload.tools, toolChoice: payload.tool_choice }, policy });
 }
 
@@ -40,10 +55,13 @@ function validRecord(r, key) {
 }
 
 export class IdlePrefixCache {
-  constructor(stateDir, { now = () => Date.now(), onDiagnostic = () => {} } = {}) {
+  constructor(stateDir, { now = () => Date.now(), onDiagnostic = () => {}, maxRecords = MAX_RECORDS } = {}) {
     this.dir = path.join(stateDir, 'idle-compact');
     this.now = now;
     this.onDiagnostic = onDiagnostic;
+    this.maxRecords = maxRecords;
+    this.pruning = null;
+    this.prunedAt = null;
   }
 
   diagnostic(code) {
@@ -64,10 +82,7 @@ export class IdlePrefixCache {
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_RECORD_BYTES) throw new Error('invalid cache file');
       const record = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (!validRecord(record, key)) throw new Error('invalid cache record');
-      if (this.now() - record.seenAt > policy.sessionLookbackHours * 3600000 ||
-          record.seenAt > this.now() + 60000 ||
-          ('createdAt' in record && (record.createdAt > this.now() + 60000 ||
-            this.now() - record.createdAt > policy.sessionLookbackHours * 3600000))) {
+      if (this.expired(record, policy)) {
         this.remove(key);
         return null;
       }
@@ -76,6 +91,12 @@ export class IdlePrefixCache {
       if (err.code !== 'ENOENT') { this.diagnostic('cache-read-failed'); this.remove(key); }
       return null;
     }
+  }
+
+  expired(record, policy) {
+    const now = this.now(), window = policy.sessionLookbackHours * 3600000;
+    return now - record.seenAt > window || record.seenAt > now + 60000 ||
+      ('createdAt' in record && (record.createdAt > now + 60000 || now - record.createdAt > window));
   }
 
   remove(key) {
@@ -99,7 +120,8 @@ export class IdlePrefixCache {
       tmp = `${file}.${crypto.randomUUID()}.tmp`;
       fs.writeFileSync(tmp, bytes, { flag: 'wx', mode: 0o600 });
       fs.renameSync(tmp, file);
-      this.prune(policy);
+      const since = this.now() - this.prunedAt;
+      if (this.prunedAt === null || since < 0 || since >= PRUNE_EVERY_MS) this.prune(policy);
       return true;
     } catch {
       if (tmp) try { fs.unlinkSync(tmp); } catch { /* unavailable */ }
@@ -108,17 +130,56 @@ export class IdlePrefixCache {
     }
   }
 
+  /** Start one background prune, or return the one that runs. Never two at a time. */
   prune(policy) {
-    // Expire records using the configured session lookback, without evicting live sessions.
-    try {
-      const stat = fs.lstatSync(this.dir);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('invalid cache directory');
-      for (const entry of fs.readdirSync(this.dir)) {
-        if (!/^[a-f0-9]{64}\.json$/.test(entry)) continue;
-        const key = entry.slice(0, -5);
-        this.load(key, policy);
+    if (this.pruning) return this.pruning;
+    this.prunedAt = this.now();
+    this.pruning = this.scan(policy)
+      .catch(() => this.diagnostic('cache-prune-failed'))
+      .finally(() => { this.pruning = null; });
+    return this.pruning;
+  }
+
+  // Expire records by the configured session lookback, then drop the least recently seen above the
+  // limit. The scan reads asynchronously in batches; each removal re-reads its one record
+  // synchronously, so a record that a request refreshed during the scan is kept.
+  async scan(policy) {
+    const stat = await fs.promises.lstat(this.dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('invalid cache directory');
+    const keys = (await fs.promises.readdir(this.dir))
+      .filter(entry => /^[a-f0-9]{64}\.json$/.test(entry)).map(entry => entry.slice(0, -5));
+    const live = [];
+    for (let i = 0; i < keys.length; i += PRUNE_BATCH) {
+      const batch = keys.slice(i, i + PRUNE_BATCH);
+      const records = await Promise.all(batch.map(key => this.peek(key)));
+      batch.forEach((key, j) => {
+        const record = records[j];
+        if (record === undefined) return;
+        if (record === null || this.expired(record, policy)) this.load(key, policy);
+        else live.push({ key, seenAt: record.seenAt });
+      });
+    }
+    live.sort((a, b) => a.seenAt - b.seenAt);
+    const excess = live.slice(0, Math.max(0, live.length - this.maxRecords));
+    for (let i = 0; i < excess.length; i += PRUNE_BATCH) {
+      if (i) await new Promise(resolve => setImmediate(resolve));
+      for (const { key, seenAt } of excess.slice(i, i + PRUNE_BATCH)) {
+        if (this.load(key, policy)?.seenAt === seenAt) this.remove(key);
       }
-    } catch { this.diagnostic('cache-prune-failed'); }
+    }
+  }
+
+  // The record as the scan sees it: undefined when missing, null when it is not a valid record.
+  async peek(key) {
+    try {
+      const file = this.file(key);
+      const stat = await fs.promises.lstat(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_RECORD_BYTES) return null;
+      const record = JSON.parse(await fs.promises.readFile(file, 'utf8'));
+      return validRecord(record, key) ? record : null;
+    } catch (err) {
+      return err.code === 'ENOENT' ? undefined : null;
+    }
   }
 
   matches(record, history) {

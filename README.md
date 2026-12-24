@@ -585,7 +585,8 @@ The summary model is mapped and its upstream format resolved independently of th
 Caching requires an explicit session identifier: Claude session headers/metadata, or Codex session,
 thread or prompt-cache identity. Anonymous requests stay unchanged; shared opening prompts are not
 used as session identity. Cache scope includes the client, caller credential digest, profile,
-model, system/tools and compaction policy. Unsupported or malformed tool histories are forwarded
+model, system/tools and compaction policy. The `x-anthropic-billing-header` line at the top of the
+system prompt is not part of the scope: Claude Code changes it on every request. Unsupported or malformed tool histories are forwarded
 unchanged. Cache failure or corruption also forwards the original request.
 
 The dashboard and `/api/idle-compact` use the same settings as the CLI. Supported fields are
@@ -594,7 +595,8 @@ and `sessionLookbackHours`. The API rejects unknown fields and invalid budgets w
 Additional bounds/defaults: `keepRecent` 1–100 (6), `userChars` 128–24000 (3000),
 `summaryMaxChars` 256–128000 (24000), and `sessionLookbackHours` 1–168 (72).
 The private cache keeps at most 256 records and expires idle clocks and prefix mappings after the
-configured lifetime. A later idle window may compact a larger prefix; ordinary appended turns
+configured lifetime. A background task removes old records at most once in 10 minutes; a request
+does not wait for it. A later idle window may compact a larger prefix; ordinary appended turns
 reuse a stable prefix. Native Codex compaction remains Codex's own responsibility.
 
 When using intact, configure the profile with an authorized intact API key. Client User-Agent
