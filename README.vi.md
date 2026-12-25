@@ -549,6 +549,8 @@ Service không chạy trong shell của bạn. Vì vậy `switch service install
 
 Mọi client đều đi qua gateway, nên service chạy gateway ở mức ưu tiên bình thường. Nếu không, hệ điều hành bóp gateway đúng lúc máy bận nhất và mọi client bị timeout: launchd bóp CPU và I/O của job không có `ProcessType`, nên plist đặt `ProcessType` là `Interactive`; Task Scheduler chạy task ở priority 7 (CPU dưới mức bình thường, ưu tiên I/O và bộ nhớ thấp), nên task đặt priority 4. Unit systemd không bị bóp. `switch doctor` cảnh báo khi service đã cài là bản cũ chưa có thiết lập này; hãy chạy lại `switch service install`. Lần cài lại cũng khởi động lại interceptor của Codex dưới service mới.
 
+Service tự dựng lại gateway khi nó chết. launchd và systemd có sẵn cơ chế này. Task trên Windows thì không, nên task chạy `supervise.mjs`: nó dựng lại gateway sau 1 giây (tối đa 10 giây nếu gateway chết liên tục) và ghi output cùng exit code vào `proxy.log`. Task cài từ bản 1.6.24 trở về trước không có phần giám sát này: `switch doctor` sẽ báo, và `switch service install` sẽ thay task.
+
 Trên Linux, unit là service systemd *của user*: nó khởi động khi bạn đăng nhập. Muốn nó chạy ngay khi máy boot mà không cần đăng nhập (ví dụ server truy cập qua SSH), chạy một lần `loginctl enable-linger $USER`. Unit ghi đường dẫn tuyệt đối của `node` hiện tại; nếu bạn quản lý Node bằng nvm và gỡ phiên bản đó, hãy chạy lại `switch service install`. Node cài bằng Homebrew được ghi bằng link `opt/<formula>/bin/node` thay vì đường dẫn `Cellar` có số phiên bản, nên `brew upgrade node` không làm hỏng service.
 
 ### Nén hội thoại khi để lâu

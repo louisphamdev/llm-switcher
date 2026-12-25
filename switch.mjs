@@ -22,10 +22,11 @@ import {
 } from './shim.mjs';
 import {
   serviceEnv, systemdUnit, launchdPlist, scheduledTaskXml, decodeConsoleText, portFromServiceText, autoupdateFromServiceText, writeServiceFile,
-  serviceRunsAtNormalPriority, stableNodeBin
+  serviceRunsAtNormalPriority, serviceRestartsGateway, stableNodeBin
 } from './service.mjs';
 
 const proxyScript = path.join(ROOT_DIR, 'proxy.mjs');
+const superviseScript = path.join(ROOT_DIR, 'supervise.mjs');
 const proxyLogPath = paths.proxyLog;
 const userProfile = os.homedir();
 
@@ -306,7 +307,7 @@ async function changePort(newPortStr) {
     } catch (err) {
       console.error(`[Error] Failed to restore config.json during rollback: ${err.message}`);
     }
-    if (svc) installService(oldPort, { autoupdate });
+    if (svc) await installService(oldPort, { autoupdate });
     else if (wasRunning) startProxyBackground(oldPort);
     let up = !svc && !wasRunning;
     for (let i = 0; i < 20 && !up; i++) { await sleep(250); up = await checkProxyRunning(oldPort); }
@@ -316,7 +317,7 @@ async function changePort(newPortStr) {
   if (svc) {
     // The unit fixes the port on its command line, so it is rewritten and restarted, not fought.
     console.log(`Reinstalling the ${svc} service on port ${p}...`);
-    if (!installService(p, { autoupdate })) await rollBack(`The ${svc} service could not be installed for port ${p}.`);
+    if (!(await installService(p, { autoupdate }))) await rollBack(`The ${svc} service could not be installed for port ${p}.`);
     let up = false;
     for (let i = 0; i < 20 && !up; i++) { await sleep(250); up = await checkProxyRunning(p); }
     if (!up) await rollBack(`The ${svc} service did not come up on port ${p}. See ${proxyLogPath}.`);
@@ -735,7 +736,7 @@ function serviceStop(kind) {
 }
 
 // Writes the service for `port` and (re)starts it, so a running unit picks up the new command line.
-function installService(port, { autoupdate = true } = {}) {
+async function installService(port, { autoupdate = true } = {}) {
   const nodeBin = stableNodeBin(process.execPath);
   const env = serviceEnv();
   if (process.platform === 'win32') {
@@ -744,9 +745,10 @@ function installService(port, { autoupdate = true } = {}) {
       const userId = process.env.USERDOMAIN && process.env.USERNAME ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}` : os.userInfo().username;
       const xmlPath = path.join(dir, 'task.xml');
       // Task Scheduler reads the XML as UTF-16, the encoding it declares.
-      fs.writeFileSync(xmlPath, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(scheduledTaskXml({ nodeBin, script: proxyScript, port, userId, autoupdate }), 'utf16le')]));
+      fs.writeFileSync(xmlPath, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(scheduledTaskXml({ nodeBin, script: superviseScript, port, userId, autoupdate }), 'utf16le')]));
       execFileSync('schtasks', ['/Create', '/TN', 'LLMSwitcher', '/XML', xmlPath, '/F'], { stdio: 'inherit' });
-      try { execFileSync('schtasks', ['/End', '/TN', 'LLMSwitcher'], { stdio: 'ignore' }); } catch {}
+      // /End alone can leave the old gateway on the port, and the new one would then find it in use.
+      await stopProxy(port);
       execFileSync('schtasks', ['/Run', '/TN', 'LLMSwitcher'], { stdio: 'ignore' });
       if (env.length) console.log(`[WARN] The scheduled task does not receive ${env.map(([k]) => k).join(', ')}. Set them as User environment variables.`);
       console.log(`[SUCCESS] Installed and started Windows Scheduled Task "LLMSwitcher" (${autoupdate ? 'auto-updates on logon and starts' : 'auto-starts on logon'}).`);
@@ -793,7 +795,7 @@ async function manageService(action) {
     const cfg = loadConfig() || config;
     const hadInterceptor = Boolean(computeLaunchState(cfg, port).blindfold);
     if (hadInterceptor) await stopRecordedBlindfold().catch(() => {});
-    if (!installService(port, { autoupdate })) {
+    if (!(await installService(port, { autoupdate }))) {
       // The old gateway may still run: it gets its interceptor back, or Codex reaches no host.
       if (hadInterceptor) await syncOrStopBlindfold(port, cfg).catch(() => {});
       process.exit(1);
@@ -1021,6 +1023,9 @@ async function runDoctor() {
   const svcText = svc ? serviceText(svc) : null;
   if (svcText !== null && !serviceRunsAtNormalPriority(svcText)) {
     warn(`[WARN] The ${svc} service runs the gateway at low priority: under CPU load every client can stall. Run 'switch service install' again.`);
+  }
+  if (svcText !== null && !serviceRestartsGateway(svcText)) {
+    warn(`[WARN] The ${svc} service does not start the gateway again when it dies. Run 'switch service install' again.`);
   }
 
   // 2. Check which profiles the targets point to

@@ -1,5 +1,12 @@
 # Changelog — LLM Switcher
 
+## Unreleased
+
+- **The Windows service starts the gateway again when it dies.** The task had no equivalent of `KeepAlive` or `Restart=always`, so a dead gateway stayed down until the next logon and every client got `502 gateway unreachable: connect ECONNREFUSED`. Task Scheduler could not help, because `conhost --headless` exits with 0 whatever its child did. The task now runs `supervise.mjs`, which starts the gateway again after 1 s, or up to 10 s when it keeps dying. After a kill of the gateway the port answered again in 1.5 s.
+- **The Windows service keeps a log.** The output of the gateway went to a console that nobody sees. It now goes to `proxy.log` with the exit code and the run time of each gateway that ended.
+- **`switch service install` replaces a running gateway on Windows.** `schtasks /End` ends only conhost, so the old gateway kept the port and the new one exited. The install now frees the port first.
+- **`switch doctor` finds a task without the supervisor.** Run `switch service install` again to fix it.
+
 ## Release 1.6.24 — 2026-12-24
 
 - **Idle compaction no longer blocks the gateway.** Each request with a session id wrote its cache record and then read and parsed every record in `STATE_DIR/idle-compact` synchronously. With 14,000 records one request blocked the event loop for 0.6 s on Linux and 5 to 7 s on Windows, and the dashboard and MCP tools reported the gateway as unreachable. The scan now runs in the background with asynchronous reads, at most once in 10 minutes and never twice at a time. A request does 0 directory reads. With 14,000 records a request takes at most 10 ms, and the worst event-loop delay during the background scan is 45 ms.

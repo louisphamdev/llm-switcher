@@ -551,6 +551,8 @@ The service runs without your shell. `switch service install` therefore copies `
 
 Every client waits on the gateway, so the service runs it at normal priority. Without that, the OS throttles it exactly when the machine is busy, and every client times out: launchd throttles the CPU and I/O of a job with no `ProcessType`, so the plist sets `ProcessType` to `Interactive`; Task Scheduler starts a task at priority 7 (below-normal CPU, low I/O and memory priority), so the task sets priority 4. A systemd unit starts unthrottled. `switch doctor` warns when the installed service is from an older release that lacks this; run `switch service install` again. The reinstall also restarts the Codex interceptor under the new service.
 
+The service starts the gateway again when it dies. launchd and systemd do this on their own. A Windows task cannot, so it runs `supervise.mjs`, which starts the gateway again after 1 s (up to 10 s when it keeps dying) and writes its output and exit code to `proxy.log`. A task from 1.6.24 or earlier has no supervisor: `switch doctor` reports it, and `switch service install` replaces it.
+
 On Linux the unit is a systemd *user* service: it starts when you log in. To start it at boot without a login (a server reached over SSH), run `loginctl enable-linger $USER` once. The unit records the absolute path of the current `node`; if you manage Node with nvm and remove that version, run `switch service install` again. A Homebrew node is recorded as its `opt/<formula>/bin/node` link, not the versioned `Cellar` path, so `brew upgrade node` does not break the service.
 
 ### Idle compaction

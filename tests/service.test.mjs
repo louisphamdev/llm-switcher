@@ -9,7 +9,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
   systemdUnit, launchdPlist, scheduledTaskXml, portFromServiceText, autoupdateFromServiceText, decodeConsoleText, serviceEnv, writeServiceFile,
-  serviceRunsAtNormalPriority, stableNodeBin
+  serviceRunsAtNormalPriority, serviceRestartsGateway, stableNodeBin
 } from '../service.mjs';
 
 const HAS_XMLLINT = (() => { try { execFileSync('xmllint', ['--version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
@@ -136,4 +136,14 @@ test('a Homebrew node is written as its stable opt link, not the versioned Cella
   assert.equal(stableNodeBin(cellar, other), cellar);
   assert.equal(stableNodeBin('/usr/local/bin/node', realpath), '/usr/local/bin/node');
   assert.equal(stableNodeBin('C:\\Program Files\\nodejs\\node.exe', realpath), 'C:\\Program Files\\nodejs\\node.exe');
+});
+
+// launchd has KeepAlive and systemd has Restart=always. A task has neither, so it must run supervise.mjs.
+test('a task that runs the gateway without a supervisor is reported', () => {
+  const task = (script) => scheduledTaskXml({ nodeBin: 'node.exe', script, port: 3456, userId: 'u', autoupdate: true });
+  assert.equal(serviceRestartsGateway(task('C:\\llm-switcher\\proxy.mjs')), false);
+  assert.equal(serviceRestartsGateway(task('C:\\llm-switcher\\supervise.mjs')), true);
+  assert.equal(portFromServiceText(task('C:\\llm-switcher\\supervise.mjs')), 3456);
+  assert.equal(serviceRestartsGateway(plist()), true);
+  assert.equal(serviceRestartsGateway(systemdUnit({ nodeBin: '/n', script: '/p', port: 1 })), true);
 });

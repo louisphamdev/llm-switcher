@@ -157,6 +157,12 @@ export function serviceRunsAtNormalPriority(text) {
   return true;
 }
 
+/** Whether the OS, or supervise.mjs inside a Windows task, starts a gateway that died again. */
+export function serviceRestartsGateway(text) {
+  const t = String(text);
+  return !t.includes('<Task') || /supervise\.mjs/.test(t);
+}
+
 /** Writes a service definition. Returns the backup path when it replaced different content. */
 export function writeServiceFile(file, content) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
