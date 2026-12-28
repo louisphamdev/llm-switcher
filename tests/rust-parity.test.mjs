@@ -1,38 +1,8 @@
-// Gives the same inputs to the Node functions and to their Rust ports, and compares every result.
-// Build the other side first: cargo build --example parity. Without it the tests are skipped.
+// The tool names and tool arguments of the Rust build against the Node build.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { compare, rng, skip } from './parity.mjs';
 import * as tv from '../toolvocab.mjs';
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const BIN = process.env.LLM_SWITCHER_PARITY_BIN || path.join(ROOT, 'rust', 'target', 'debug', 'examples', 'parity');
-const skip = !fs.existsSync(BIN) && 'the Rust example "parity" is not built';
-
-// Seeded, so a failure repeats.
-function rng(seed) {
-  let s = seed >>> 0;
-  const next = () => { s = (s + 0x6d2b79f5) >>> 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-  return { next, int: n => Math.floor(next() * n), pick: a => a[Math.floor(next() * a.length)], chance: p => next() < p };
-}
-
-function compare(cases, node) {
-  const input = cases.map(c => JSON.stringify(c)).join('\n') + '\n';
-  const r = spawnSync(BIN, { input, encoding: 'utf8', maxBuffer: 1 << 30 });
-  assert.equal(r.status, 0, r.stderr);
-  const lines = r.stdout.trimEnd().split('\n');
-  assert.equal(lines.length, cases.length);
-  let changed = 0;
-  cases.forEach((c, i) => {
-    const want = JSON.parse(JSON.stringify(node[c.fn](...c.args)));
-    assert.deepEqual(JSON.parse(lines[i]), want, `${c.fn}(${JSON.stringify(c.args).slice(0, 1500)})`);
-    if (JSON.stringify(want) !== JSON.stringify(c.args[0])) changed++;
-  });
-  return changed;
-}
 
 const NAMES = ['Bash', 'PowerShell', 'Read', 'read', 'Write', 'Edit', 'MultiEdit', 'Glob', 'Grep', 'ToolSearch', 'TodoWrite', 'TaskList', 'WebFetch', 'WebSearch',
   'shell', 'exec_command', 'apply_patch', 'update_plan', 'read_file', 'list_dir', 'str_replace_editor', 'run_shell_command', 'readFile2Go', 'open-url', 'tool', 'Agent', 'Monitor',
@@ -48,8 +18,6 @@ test('toolvocab: names, aliases and mentions', { skip }, () => {
     const options = { allowHyphens: r.chance(0.5) };
     const names = Array.from({ length: 1 + r.int(7) }, word);
     cases.push({ fn: 'sanitizeToolName', args: [word(), options] }, { fn: 'tokenize', args: [word()] }, { fn: 'nameMap', args: [names, options] });
-    const ir = { tools: names.slice(0, 2).map(name => ({ name })), messages: [{ role: 'assistant', toolCalls: names.slice(2, 4).map(name => ({ name })) }, { role: 'tool', name: names[4] }], toolChoice: names[5] ? { name: names[5] } : 'auto' };
-    cases.push({ fn: 'nameMapForIR', args: [ir, options, names] });
     const pairs = [...new Set(names)].map(n => [n, tv.sanitizeToolName(n, options)]);
     const text = Array.from({ length: r.int(14) }, () => r.pick([word(), word(), ' ', ', ', '-', '_', '(', '`', 'and', '.'])).join('');
     cases.push({ fn: 'mentions', args: [text, pairs] });
@@ -58,7 +26,6 @@ test('toolvocab: names, aliases and mentions', { skip }, () => {
     sanitizeToolName: tv.sanitizeToolName,
     tokenize: tv.tokenize,
     nameMap: (names, o) => { const m = tv.createToolNameMap(names, o); return names.map(n => m.name(n)); },
-    nameMapForIR: (ir, o, names) => { const m = tv.toolNameMapForIR(ir, o); return names.map(n => m.name(n)); },
     mentions: (text, pairs) => tv.rewriteToolNameMentions(text, new Map(pairs))
   });
 });

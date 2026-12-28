@@ -10,6 +10,10 @@ use std::collections::{HashMap, HashSet};
 use aws_lc_rs::digest;
 use serde_json::{Map, Value};
 
+use crate::formats::ir::Tool;
+use crate::formats::schema::strip_placeholders;
+use crate::js;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Cap {
     Shell,
@@ -165,8 +169,8 @@ fn schema_match<'a>(key: &str, value: &Value, keys: &[&'a String]) -> Option<&'a
 
 /// The arguments as the schema names them, or `None` when nothing changes. A key with no single fit
 /// stays, and the order stays.
-fn repair_args(args: &Map<String, Value>, tool: &Value) -> Option<Map<String, Value>> {
-    let keys: Vec<&String> = tool["parameters"]["properties"].as_object()?.keys().collect();
+fn repair_args(args: &Map<String, Value>, parameters: &Value) -> Option<Map<String, Value>> {
+    let keys: Vec<&String> = parameters["properties"].as_object()?.keys().collect();
     let mut renames: HashMap<&String, &String> = HashMap::new();
     let mut counts: HashMap<&String, usize> = HashMap::new();
     for (key, value) in args {
@@ -252,20 +256,6 @@ impl ToolNameMap {
         Self { forward, allow_hyphens }
     }
 
-    /// Every name an IR carries: declared tools, calls and results in the history, a forced choice.
-    pub fn for_ir(ir: &Value, allow_hyphens: bool) -> Self {
-        let list = |v: &'_ Value| v.as_array().cloned().unwrap_or_default();
-        let mut names: Vec<String> = Vec::new();
-        let mut add = |v: &Value| names.extend(v.as_str().map(str::to_owned));
-        list(&ir["tools"]).iter().for_each(|t| add(&t["name"]));
-        for message in list(&ir["messages"]) {
-            list(&message["toolCalls"]).iter().for_each(|t| add(&t["name"]));
-            add(&message["name"]);
-        }
-        add(&ir["toolChoice"]["name"]);
-        Self::new(names.iter().map(String::as_str), allow_hyphens)
-    }
-
     pub fn name(&self, name: &str) -> String {
         self.forward.get(name).cloned().unwrap_or_else(|| sanitize_tool_name(name, self.allow_hyphens))
     }
@@ -315,7 +305,7 @@ pub fn rewrite_tool_search_args(name: &str, args: &Value, names: &HashMap<String
 }
 
 struct Declared {
-    tool: Value,
+    parameters: Value,
     namespaced: bool,
     caps: HashSet<Cap>,
 }
@@ -327,29 +317,46 @@ pub struct ToolVocab {
     /// Upstream alias to the name the client declared.
     shortened: HashMap<String, String>,
     useful: bool,
+    /// Upstream name to the schema it was sent with, where Gemini needed a placeholder key.
+    padded: HashMap<String, Value>,
 }
 
 impl ToolVocab {
     /// `names` are other names of the request, so an alias is the one the request was sent with.
-    pub fn new(declared: &[Value], allow_hyphens: bool, names: &[String]) -> Self {
+    pub fn new(declared: &[Tool], allow_hyphens: bool, names: &[String]) -> Self {
         // A tool the provider runs is no target: it would move the work to the user's machine.
-        let own: Vec<(&str, &Value)> = declared
-            .iter()
-            .filter(|t| t["side"] != "provider")
-            .filter_map(|t| t["name"].as_str().filter(|n| !n.is_empty()).map(|n| (n, t)))
-            .collect();
-        let aliases = ToolNameMap::new(own.iter().map(|(n, _)| *n).chain(names.iter().map(String::as_str)), allow_hyphens);
+        let own: Vec<&Tool> = declared.iter().filter(|t| !t.provider_run && !t.name.is_empty()).collect();
+        let aliases = ToolNameMap::new(own.iter().map(|t| t.name.as_str()).chain(names.iter().map(String::as_str)), allow_hyphens);
         let mut vocab = Self::default();
-        for (name, tool) in own {
+        for Tool { name, parameters, .. } in own {
             let alias = aliases.name(name);
-            if alias != name {
-                vocab.shortened.insert(alias, name.to_owned());
+            if alias != *name {
+                vocab.shortened.insert(alias, name.clone());
             }
-            let entry = Declared { tool: tool.clone(), namespaced: is_namespaced(name), caps: capabilities(name) };
-            vocab.tools.push((name.to_owned(), entry));
+            let entry = Declared { parameters: parameters.clone(), namespaced: is_namespaced(name), caps: capabilities(name) };
+            vocab.tools.push((name.clone(), entry));
         }
         vocab.useful = vocab.tools.len() >= 2 && vocab.tools.iter().any(|(_, t)| !t.caps.is_empty());
         vocab
+    }
+
+    pub fn with_padding(mut self, padded: Vec<(String, Value)>) -> Self {
+        self.padded = padded.into_iter().collect();
+        self
+    }
+
+    /// The padded schema of a call, by its upstream name or its client name. Two padded tools that share a
+    /// client name make that name unclear, so neither is taken.
+    fn padding(&self, name: &str) -> Option<&Value> {
+        if self.padded.is_empty() {
+            return None;
+        }
+        self.padded.get(name).or_else(|| {
+            let client = self.name(name);
+            let mut fits = self.padded.iter().filter(|(upstream, _)| self.name(upstream) == client);
+            let only = fits.next()?;
+            fits.next().is_none().then_some(only.1)
+        })
     }
 
     fn get(&self, name: &str) -> Option<&Declared> {
@@ -387,21 +394,32 @@ impl ToolVocab {
 
     /// Truncated JSON passes unchanged.
     pub fn args(&self, upstream: &str, args: &str) -> String {
+        let repaired = self.repaired_args(upstream, args);
+        let Some(schema) = self.padding(upstream) else { return repaired };
+        let source = if repaired.is_empty() { "{}" } else { &repaired };
+        match js::parse(source.as_bytes()) {
+            Ok(mut value) => if strip_placeholders(&mut value, schema) { js::to_json(&value) } else { repaired },
+            Err(_) => repaired,
+        }
+    }
+
+    fn repaired_args(&self, upstream: &str, args: &str) -> String {
         let name = self.name(upstream);
         let Some(declared) = self.get(&name) else { return args.to_owned() };
         let source = if args.is_empty() { "{}" } else { args };
-        let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(source) else { return args.to_owned() };
-        let repaired = repair_args(&parsed, &declared.tool);
+        let Ok(Value::Object(parsed)) = js::parse(source.as_bytes()) else { return args.to_owned() };
+        let repaired = repair_args(&parsed, &declared.parameters);
         let changed = repaired.is_some();
         let value = Value::Object(repaired.unwrap_or(parsed));
         match rewrite_tool_search_args(&name, &value, &self.shortened) {
-            Some(v) => v.to_string(),
-            None if changed => value.to_string(),
+            Some(v) => js::to_json(&v),
+            None if changed => js::to_json(&value),
             None => args.to_owned(),
         }
     }
 
     pub fn needs_args_rewrite(&self, upstream: &str) -> bool {
-        !self.shortened.is_empty() && self.name(upstream) == "ToolSearch" && self.get("ToolSearch").is_some()
+        self.padding(upstream).is_some()
+            || !self.shortened.is_empty() && self.name(upstream) == "ToolSearch" && self.get("ToolSearch").is_some()
     }
 }

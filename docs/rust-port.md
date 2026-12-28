@@ -10,10 +10,10 @@ Each part goes into service when the checks below pass. The interceptor goes fir
 | --- | --- | --- |
 | `blindfold/blindfold.mjs`, `wsframe.mjs` | In service: `rust/src/blindfold/`, `rust/src/wsframe.rs` | The full Node test suite, a load test and real Claude Code and Codex sessions, see below |
 | `toolvocab.mjs` | Ported: `rust/src/toolvocab.rs` | `tests/rust-parity.test.mjs`, 27,000 random cases |
-| `formats.mjs`, `compaction.mjs`, `upstream-stream.mjs` | Next | |
-| `proxy.mjs`, `state.mjs` (the parts the gateway uses), `windows.mjs`, `catalog.mjs`, `contract.mjs`, `goalcheck*.mjs`, `idle*.mjs` | Open | Run the `*.e2e` test files against the binary |
-| Blindfold inside the gateway process | Open | Then `blindfold.json`, the identity probe, `/_control/active-tools` and the child process go away |
-| `switch.mjs` and the other commands | Last | They do not stay in memory |
+| `formats.mjs`, `compaction.mjs`, `upstream-stream.mjs` | Ported: `rust/src/formats/`, `rust/src/compaction.rs`, `rust/src/sse.rs` | `tests/rust-formats.test.mjs`, 34,500 random requests, histories, streams, answers and summaries without a difference |
+| The request path of `proxy.mjs`: `/v1/*`, the Codex WebSocket, `/v1internal:*`, with `idle*.mjs`, `goalcheck*.mjs`, `windows.mjs` and `contract.mjs` | Next | Run the `*.e2e` test files against the binary |
+| Blindfold inside the gateway process | Open | Then the child process goes away |
+| The admin API that writes `config.json`, the catalog, the update, and `switch.mjs` | Stay in Node | The gateway starts them for one action, so they hold no memory, and the write rules of `state.mjs` have one copy |
 
 Checked 2026-12-28:
 
@@ -36,10 +36,12 @@ Checked 2026-12-28:
 
 ```sh
 cd rust && cargo test && cargo build --example parity && cargo build && cd ..
-node --test tests/rust-parity.test.mjs
+node --test tests/rust-parity.test.mjs tests/rust-formats.test.mjs
 LLM_SWITCHER_BLINDFOLD_BIN=$PWD/rust/target/debug/llm-switcher node --test tests/blindfold*.test.mjs
 cd rust && cargo build --release --locked --target x86_64-unknown-linux-musl
 ```
+
+The `rust` job of `.github/workflows/test.yml` runs these checks on every push.
 
 ## Rules of the port
 

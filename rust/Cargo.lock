@@ -59,6 +59,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "brotli"
 version = "9.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -447,6 +453,7 @@ name = "llm-switcher"
 version = "2.0.0-alpha.1"
 dependencies = [
  "aws-lc-rs",
+ "base64",
  "brotli",
  "bytes",
  "flate2",
@@ -455,6 +462,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "ruzstd",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",

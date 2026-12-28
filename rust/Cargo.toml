@@ -18,6 +18,8 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 ruzstd = "0.9.1"
+serde = "1.0.228"
+base64 = "0.23.1"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tokio = { version = "1.55.1", default-features = false, features = ["rt", "net", "io-util", "time", "signal", "macros", "sync"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
