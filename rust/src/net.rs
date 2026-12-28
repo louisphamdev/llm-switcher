@@ -1,0 +1,291 @@
+//! Outgoing connections: TCP over every address of a host, TLS, and one pooled HTTP client.
+
+use std::future::Future;
+use std::io::{Error, ErrorKind, Write};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_ENCODING, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
+use hyper::{Method, Request, Uri};
+use hyper_util::client::legacy;
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, ServerName};
+use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto};
+use tokio_rustls::{TlsConnector, client::TlsStream};
+
+use crate::js;
+
+/// The time an address may take when another one is left to try.
+const ATTEMPT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The time an upstream may take to send its first header.
+const HEADERS_TIMEOUT: Duration = Duration::from_secs(300);
+/// Short: many servers close an idle connection after 5 s, and a POST on a closed one fails.
+const POOL_IDLE: Duration = Duration::from_secs(4);
+
+pub async fn connect_any(addresses: &[SocketAddr], last_limit: Duration) -> std::io::Result<TcpStream> {
+    let mut last = Error::new(ErrorKind::NotFound, "no address");
+    for (i, address) in addresses.iter().enumerate() {
+        // Only the last address gets the whole time: a broken IPv6 route must not hide IPv4.
+        let limit = if i + 1 == addresses.len() { last_limit } else { ATTEMPT };
+        last = match tokio::time::timeout(limit, TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Ok(Err(err)) if err.kind() == ErrorKind::ConnectionRefused => Error::new(err.kind(), format!("connect ECONNREFUSED {address}")),
+            Ok(Err(err)) => Error::new(err.kind(), format!("connect {address}: {err}")),
+            Err(_) => Error::new(ErrorKind::TimedOut, format!("connect ETIMEDOUT {address}")),
+        };
+    }
+    Err(last)
+}
+
+/// The public roots, plus the file under which a company CA is already installed for Node.
+pub fn client_tls() -> Result<TlsConnector, String> {
+    let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    if let Some(file) = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|f| !f.is_empty()) {
+        match CertificateDer::pem_file_iter(&file) {
+            Ok(certs) => {
+                roots.add_parsable_certificates(certs.flatten());
+            }
+            Err(err) => eprintln!("[llm-switcher] ignoring NODE_EXTRA_CA_CERTS: {err}"),
+        }
+    }
+    let mut config = ClientConfig::builder_with_provider(Arc::new(crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+#[derive(Clone)]
+struct Connector(TlsConnector);
+
+enum Upstream {
+    Plain(TokioIo<TcpStream>),
+    Tls(Box<TokioIo<TlsStream<TcpStream>>>),
+}
+
+impl tower_service::Service<Uri> for Connector {
+    type Response = Upstream;
+    type Error = Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Upstream, Error>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let tls = self.0.clone();
+        Box::pin(async move {
+            let secure = uri.scheme_str() == Some("https");
+            let host = uri.host().unwrap_or("").trim_matches(['[', ']']).to_owned();
+            let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+            let found = tokio::net::lookup_host((host.as_str(), port)).await;
+            let addresses: Vec<SocketAddr> = found.map_err(|e| Error::new(e.kind(), format!("getaddrinfo {host}: {e}")))?.collect();
+            let stream = connect_any(&addresses, CONNECT_TIMEOUT).await?;
+            if !secure {
+                return Ok(Upstream::Plain(TokioIo::new(stream)));
+            }
+            let name = ServerName::try_from(host).map_err(Error::other)?;
+            let shaken = tokio::time::timeout(CONNECT_TIMEOUT, tls.connect(name, stream)).await;
+            Ok(Upstream::Tls(Box::new(TokioIo::new(shaken.map_err(|_| Error::new(ErrorKind::TimedOut, "TLS handshake timed out"))??))))
+        })
+    }
+}
+
+impl Connection for Upstream {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+macro_rules! each {
+    ($self:ident, $s:ident => $call:expr) => {
+        match $self.get_mut() {
+            Upstream::Plain($s) => $call,
+            Upstream::Tls($s) => $call,
+        }
+    };
+}
+
+impl hyper::rt::Read for Upstream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: hyper::rt::ReadBufCursor<'_>) -> Poll<std::io::Result<()>> {
+        each!(self, s => Pin::new(s).poll_read(cx, buf))
+    }
+}
+
+impl hyper::rt::Write for Upstream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        each!(self, s => Pin::new(s).poll_write(cx, buf))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        each!(self, s => Pin::new(s).poll_flush(cx))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        each!(self, s => Pin::new(s).poll_shutdown(cx))
+    }
+}
+
+/// The innermost reason of an error: the outer ones only say "client error".
+fn reason(err: &dyn std::error::Error) -> String {
+    let mut err = err;
+    while let Some(source) = err.source() {
+        err = source;
+    }
+    err.to_string()
+}
+
+pub struct Client {
+    http: legacy::Client<Connector, Full<Bytes>>,
+    idle: Duration,
+}
+
+impl Client {
+    pub fn new() -> Result<Self, String> {
+        let http = legacy::Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(POOL_IDLE)
+            .pool_timer(TokioTimer::new())
+            .http1_max_headers(200)
+            .build(Connector(client_tls()?));
+        let idle = crate::sse::idle_ms(std::env::var("LLM_SWITCHER_UPSTREAM_IDLE_MS").ok().as_deref());
+        Ok(Self { http, idle: Duration::from_millis(idle) })
+    }
+
+    /// One request, with the headers `fetch` of Node adds. An upstream can know its clients by them.
+    /// A 307 or 308 is followed; another redirect is the answer.
+    pub async fn send(&self, method: Method, url: &str, mut headers: HeaderMap, body: Bytes) -> Result<Answer, String> {
+        for (name, value) in [(ACCEPT, "*/*"), (ACCEPT_LANGUAGE, "*"), (HeaderName::from_static("sec-fetch-mode"), "cors"), (USER_AGENT, "node")] {
+            headers.entry(name).or_insert(HeaderValue::from_static(value));
+        }
+        let mut target = url::Url::parse(url).map_err(|e| format!("Failed to parse URL from {url}: {e}"))?;
+        for _ in 0..5 {
+            let mut request = Request::builder().method(method.clone()).uri(target.as_str()).body(Full::new(body.clone())).map_err(|e| e.to_string())?;
+            *request.headers_mut() = headers.clone();
+            let sent = tokio::time::timeout(HEADERS_TIMEOUT, self.http.request(request)).await;
+            let response = sent.map_err(|_| "the upstream sent no headers for 300s".to_owned())?.map_err(|e| reason(&e))?;
+            let (parts, body) = response.into_parts();
+            let next = parts.headers.get(LOCATION).and_then(|l| l.to_str().ok()).and_then(|l| target.join(l).ok());
+            if let (307 | 308, Some(next)) = (parts.status.as_u16(), next) {
+                if next.origin() != target.origin() {
+                    for secret in ["authorization", "x-api-key", "cookie"] {
+                        headers.remove(secret);
+                    }
+                }
+                target = next;
+                continue;
+            }
+            let encoding = parts.headers.get(CONTENT_ENCODING).and_then(|e| e.to_str().ok()).unwrap_or("").trim().to_ascii_lowercase();
+            return Ok(Answer { status: parts.status.as_u16(), headers: parts.headers, body, inflate: Inflate::new(&encoding), idle: self.idle });
+        }
+        Err("too many redirects".into())
+    }
+
+    pub async fn post_json(&self, url: &str, headers: HeaderMap, body: &Value) -> Result<Answer, String> {
+        self.send(Method::POST, url, headers, js::to_json(body).into()).await
+    }
+}
+
+enum Inflate {
+    None,
+    Gzip(flate2::write::MultiGzDecoder<Vec<u8>>),
+    Deflate(flate2::write::ZlibDecoder<Vec<u8>>),
+    Brotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
+}
+
+impl Inflate {
+    fn new(encoding: &str) -> Self {
+        match encoding {
+            "gzip" | "x-gzip" => Self::Gzip(flate2::write::MultiGzDecoder::new(Vec::new())),
+            "deflate" => Self::Deflate(flate2::write::ZlibDecoder::new(Vec::new())),
+            "br" => Self::Brotli(Box::new(brotli::DecompressorWriter::new(Vec::new(), 4096))),
+            _ => Self::None,
+        }
+    }
+
+    fn feed(&mut self, data: Bytes) -> std::io::Result<Bytes> {
+        macro_rules! through {
+            ($d:expr) => {{
+                $d.write_all(&data)?;
+                $d.flush()?;
+                Ok(std::mem::take($d.get_mut()).into())
+            }};
+        }
+        match self {
+            Self::None => Ok(data),
+            Self::Gzip(d) => through!(d),
+            Self::Deflate(d) => through!(d),
+            Self::Brotli(d) => through!(d),
+        }
+    }
+}
+
+/// An answer of an upstream. Dropping it closes the connection, so the upstream stops to write.
+pub struct Answer {
+    pub status: u16,
+    pub headers: HeaderMap,
+    body: Incoming,
+    inflate: Inflate,
+    idle: Duration,
+}
+
+impl Answer {
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    pub fn header(&self, name: &str) -> &str {
+        self.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+    }
+
+    /// The next bytes, or `None` at a clean end. An upstream that sends nothing for too long is an error.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, String> {
+        loop {
+            let frame = tokio::time::timeout(self.idle, self.body.frame()).await;
+            let Some(frame) = frame.map_err(|_| format!("upstream stream sent nothing for {}s", (self.idle.as_millis() as f64 / 1000.0).round()))? else {
+                return Ok(None);
+            };
+            let Ok(data) = frame.map_err(|e| reason(&e))?.into_data() else { continue };
+            let data = self.inflate.feed(data).map_err(|e| e.to_string())?;
+            if !data.is_empty() {
+                return Ok(Some(data));
+            }
+        }
+    }
+
+    pub async fn bytes(mut self) -> Result<Vec<u8>, String> {
+        let mut all = Vec::new();
+        while let Some(chunk) = self.chunk().await? {
+            all.extend_from_slice(&chunk);
+        }
+        Ok(all)
+    }
+
+    /// What came of the body, as text. For the message of an error answer.
+    pub async fn text(mut self) -> String {
+        let mut all = Vec::new();
+        while let Ok(Some(chunk)) = self.chunk().await {
+            all.extend_from_slice(&chunk);
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    }
+
+    pub async fn json(self) -> Result<Value, String> {
+        js::parse(&self.bytes().await?)
+    }
+}

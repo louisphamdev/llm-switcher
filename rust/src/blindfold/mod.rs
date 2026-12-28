@@ -32,17 +32,17 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig, crypto};
+use tokio_rustls::rustls::{ServerConfig, crypto};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use self::capture::{Capture, Exchange, WsCapture};
 use crate::args::{Args, parse_port};
 use crate::config::derive_active_tools;
+use crate::net::{client_tls, connect_any};
 use crate::wsframe::negotiates_deflate;
 
 const IDLE: Duration = Duration::from_secs(120);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
-const ATTEMPT: Duration = Duration::from_secs(5);
 
 type AnyBody = BoxBody<Bytes, hyper::Error>;
 type Answer = Response<AnyBody>;
@@ -172,23 +172,7 @@ fn tls(dir: &std::path::Path) -> Result<(TlsAcceptor, TlsConnector), String> {
         .map_err(|e| unreadable(e.to_string()))?;
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
 
-    let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    // The variable a company CA is already installed under for the Node build and for Claude Code.
-    if let Some(file) = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|f| !f.is_empty()) {
-        match CertificateDer::pem_file_iter(&file) {
-            Ok(certs) => {
-                roots.add_parsable_certificates(certs.flatten());
-            }
-            Err(err) => eprintln!("[blindfold] ignoring NODE_EXTRA_CA_CERTS: {err}"),
-        }
-    }
-    let mut client = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    client.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok((TlsAcceptor::from(Arc::new(server)), TlsConnector::from(Arc::new(client))))
+    Ok((TlsAcceptor::from(Arc::new(server)), client_tls()?))
 }
 
 fn full(body: impl Into<Bytes>) -> AnyBody {
@@ -225,23 +209,6 @@ fn split_target(target: &str) -> (&str, u16) {
         Some((host, port)) if !host.is_empty() && !port.contains(']') => (host, parse_port(port).unwrap_or(443)),
         _ => (target, 443),
     }
-}
-
-async fn connect_any(addresses: &[SocketAddr]) -> std::io::Result<TcpStream> {
-    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
-    for (i, address) in addresses.iter().enumerate() {
-        // Only the last address gets the whole time: a broken IPv6 route must not hide IPv4.
-        let limit = if i + 1 == addresses.len() { IDLE } else { ATTEMPT };
-        match tokio::time::timeout(limit, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Ok(Err(err)) => last = err,
-            Err(_) => last = std::io::ErrorKind::TimedOut.into(),
-        }
-    }
-    Err(last)
 }
 
 fn is_upgrade(request: &Request<Incoming>) -> bool {
@@ -356,7 +323,7 @@ impl Interceptor {
             }
         };
         self.log(|| format!("tunnel CONNECT {target} -> {}", addresses[0]));
-        let Ok(upstream) = connect_any(&addresses).await else { return closing(502) };
+        let Ok(upstream) = connect_any(&addresses, IDLE).await else { return closing(502) };
         tokio::spawn(async move {
             if let Ok(upgraded) = hyper::upgrade::on(request).await {
                 relay::run(TokioIo::new(upgraded), upstream, Some(IDLE), None).await;
@@ -431,7 +398,7 @@ impl Interceptor {
             Some((_, address)) => vec![*address],
             None => tokio::net::lookup_host((host, 443)).await?.collect(),
         };
-        let stream = connect_any(&addresses).await?;
+        let stream = connect_any(&addresses, IDLE).await?;
         let name = ServerName::try_from(host.to_owned()).map_err(std::io::Error::other)?;
         Ok(Box::new(self.connector.connect(name, stream).await?))
     }

@@ -14,6 +14,12 @@ impl Args {
         self.0.get(i + 1).map(String::as_str).filter(|v| !v.is_empty() && !v.starts_with("--"))
     }
 
+    /// The value after a one-letter flag, as `-p 3456`.
+    pub fn short(&self, flag: &str) -> Option<&str> {
+        let i = self.0.iter().position(|a| a == flag)?;
+        self.0.get(i + 1).map(String::as_str)
+    }
+
     pub fn has(&self, name: &str) -> bool {
         let flag = format!("--{name}");
         self.0.contains(&flag)
