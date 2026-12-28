@@ -86,7 +86,10 @@ async function fixture(t, { model = '', codex = false } = {}) {
     await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2000))]);
     if (child.exitCode === null) { child.kill('SIGKILL'); await exited; }
   };
-  t.after(async () => { await stop(); upstream.closeAllConnections?.();
+  t.after(async () => {
+    // A cache error is only a log line of the gateway: without it, a failure on a CI machine has no cause.
+    for (const line of logs.split('\n')) if (line.includes('forwarding is preserved')) t.diagnostic(line);
+    await stop(); upstream.closeAllConnections?.();
     await new Promise(resolve => upstream.close(resolve)); fs.rmSync(dir, { recursive: true, force: true }); });
   await start();
   const send = async (body, { session = 'session-one', responses = false } = {}) => {

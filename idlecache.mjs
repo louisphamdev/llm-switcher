@@ -119,7 +119,7 @@ export class IdlePrefixCache {
       const file = this.file(record.key);
       tmp = `${file}.${crypto.randomUUID()}.tmp`;
       fs.writeFileSync(tmp, bytes, { flag: 'wx', mode: 0o600 });
-      fs.renameSync(tmp, file);
+      this.replace(tmp, file, bytes);
       const since = this.now() - this.prunedAt;
       if (this.prunedAt === null || since < 0 || since >= PRUNE_EVERY_MS) this.prune(policy);
       return true;
@@ -127,6 +127,16 @@ export class IdlePrefixCache {
       if (tmp) try { fs.unlinkSync(tmp); } catch { /* unavailable */ }
       this.diagnostic('cache-write-failed');
       return false;
+    }
+  }
+
+  // Windows refuses a rename over a file that is open, and the prune or a virus scanner may read it.
+  // Writing in place is allowed then. A crash in the middle leaves an invalid record, which load() drops.
+  replace(tmp, file, bytes) {
+    try { fs.renameSync(tmp, file); } catch (err) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(err.code)) throw err;
+      fs.writeFileSync(file, bytes, { mode: 0o600 });
+      fs.unlinkSync(tmp);
     }
   }
 

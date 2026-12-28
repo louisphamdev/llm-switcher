@@ -142,6 +142,24 @@ test('the background prune keeps a record that a request refreshed while the sca
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'idle-compact', `${key}.json`))).seenAt, cache.now());
 });
 
+// Windows refuses to rename over a file that is open, and the background prune opens every record.
+// The first two turns of a session are close enough to meet it (EPERM on windows-latest, 2026-12-28).
+test('a record that the background prune holds open is still saved, and the pause is not lost', async t => {
+  const diagnostics = [];
+  const { cache, dir, advance } = cacheFixture(t, { onDiagnostic: code => diagnostics.push(code) });
+  const p = policy(); const body = fixture(); const key = keyFor(body);
+  cache.visit(key, body.messages, p); await cache.pruning;
+  advance(20 * 60000);
+  const renameSync = fs.renameSync;
+  fs.renameSync = () => { throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' }); };
+  let visited;
+  try { visited = cache.visit(key, body.messages, p); } finally { fs.renameSync = renameSync; }
+  assert.equal(visited.idleMs, 20 * 60000);
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'idle-compact')), [`${key}.json`], 'no temporary file stays');
+  assert.equal(cache.load(key, p).seenAt, cache.now());
+});
+
 test('the background prune removes the least recently seen records above the record limit', async t => {
   const { cache, dir } = cacheFixture(t, { maxRecords: 5 });
   const keys = seedRecords(dir, 8, i => 100000000 - 1000 + i);

@@ -159,10 +159,20 @@ export class Page {
     this.listeners.get(method).push(cb);
   }
 
-  send(method, params = {}) {
+  // A browser that stopped drawing never answers a call that waits for a frame. The limit names that
+  // call; without it the whole CI job hung for 20 minutes and said nothing.
+  send(method, params = {}, timeout = 30000) {
     const id = this.nextId++;
     this.ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`the browser did not answer ${method} in ${timeout} ms: ${JSON.stringify(params).slice(0, 200)}`));
+      }, timeout);
+      timer.unref();
+      const settle = fn => value => { clearTimeout(timer); fn(value); };
+      this.pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
+    });
   }
 
   close() { try { this.ws.close(); } catch { /* already closed */ } }
