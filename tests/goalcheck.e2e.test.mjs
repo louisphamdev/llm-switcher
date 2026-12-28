@@ -4,11 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { pidsNaming, reapDir } from './helpers.mjs';
+import { spawnGateway } from './gateway-process.mjs';
 
-const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 
 // Every temp directory goes once more after the file, so a setup that fails early leaves none behind.
@@ -160,7 +158,7 @@ async function fixture(t) {
     }
   }));
 
-  const child = spawn(process.execPath, [path.join(root, 'proxy.mjs')], {
+  const child = spawnGateway([], {
     env: {
       ...process.env,
       LLM_SWITCHER_CONFIG: configPath,

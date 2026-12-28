@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { skipReason } from './cdp.mjs';
 import { pidsNaming } from './helpers.mjs';
+import { runsRust } from './gateway-process.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const url = (f) => JSON.stringify(pathToFileURL(path.join(HERE, f)).href);
@@ -33,8 +34,8 @@ const PRELUDE = (awaitStart) => `
   fx.writeConfig(cfg);
   const sync = fx.api('/api/blindfold/sync', {});
   ${awaitStart ? `const r = await sync; if (r.status !== 200) throw new Error('no interceptor: ' + JSON.stringify(r.json));` : 'sync.catch(() => {});'}
-  for (let i = 0; i < 200 && !pidsNaming(fx.dir).length; i++) await new Promise(r => setTimeout(r, 25));
-  if (!pidsNaming(fx.dir).length) throw new Error('the gateway started no interceptor');
+  ${runsRust ? '' : `for (let i = 0; i < 200 && !pidsNaming(fx.dir).length; i++) await new Promise(r => setTimeout(r, 25));
+  if (!pidsNaming(fx.dir).length) throw new Error('the gateway started no interceptor');`}
 `;
 
 async function inPrivateTmp(t, script, act) {

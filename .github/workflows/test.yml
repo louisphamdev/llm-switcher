@@ -55,3 +55,7 @@ jobs:
       - run: node --test tests/blindfold*.test.mjs
         env:
           LLM_SWITCHER_BLINDFOLD_BIN: ${{ github.workspace }}/rust/target/debug/llm-switcher
+      # The suite of the other job, with the Rust gateway in place of proxy.mjs.
+      - run: npm test
+        env:
+          LLM_SWITCHER_GATEWAY_BIN: ${{ github.workspace }}/rust/target/debug/llm-switcher

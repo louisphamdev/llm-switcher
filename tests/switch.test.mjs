@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gatewayProgram, runsRust, spawnGateway } from './gateway-process.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const POSIX = process.platform !== 'win32';
@@ -146,8 +147,16 @@ test('switch on installs no shims when the launch files live outside the checkou
   assert.equal(fs.existsSync(path.join(ws.home, '.llm-switcher', 'bin', 'claude')), false);
 });
 
-// Only the named script starts late: the CLI itself runs at normal speed.
-const slowStart = (script, ms) => ({ NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(`if ((process.argv[1] || '').endsWith('${script}')) { const end = Date.now() + ${ms}; while (Date.now() < end) {} }`)}` });
+// Only the gateway starts late: the CLI itself runs at normal speed. The Rust build reads no NODE_OPTIONS.
+const slowStart = (dir, ms) => {
+  if (!runsRust) {
+    const wait = `if ((process.argv[1] || '').endsWith('proxy.mjs')) { const end = Date.now() + ${ms}; while (Date.now() < end) {} }`;
+    return { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(wait)}` };
+  }
+  const script = path.join(dir, 'slow-gateway');
+  fs.writeFileSync(script, `#!/bin/sh\nsleep ${ms / 1000}\nexec '${gatewayProgram}' "$@"\n`, { mode: 0o755 });
+  return { LLM_SWITCHER_GATEWAY_BIN: script };
+};
 
 // A gateway that comes up after the 5 s wait must not stay on the new port after the rollback
 // (follow-up RACER-5).
@@ -156,7 +165,7 @@ test('switch port stops the new gateway it started when it rolls back', { skip: 
   const next = await freePort();
   const ws = await workspace(t, port);
   assert.equal((await run(ws, ['on', 'plain'])).status, 0);
-  const r = await run(ws, ['port', String(next)], { env: slowStart('proxy.mjs', 7000) });
+  const r = await run(ws, ['port', String(next)], { env: slowStart(ws.dir, 7000) });
   assert.notEqual(r.status, 0, r.stdout);
   await new Promise(res => setTimeout(res, 8000));
   const probe = await new Promise(res => {
@@ -250,7 +259,7 @@ test('R7: gateway process startup and reconcile refuse while getMigrationCollisi
 // A gateway started straight (not through `switch`) is what the service and the tests do, and it
 // has to refuse every route that would rewrite a config.json it cannot rewrite. Returns its log.
 async function startGateway(t, dir, cfgPath, port, extraEnv = {}) {
-  const child = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(port)], {
+  const child = spawnGateway(['--port', String(port)], {
     env: {
       ...process.env, LLM_SWITCHER_CONFIG: cfgPath, LLM_SWITCHER_STATE_DIR: dir,
       CLAUDE_CONFIG_DIR: path.join(dir, 'claude'), LLM_SWITCHER_PORT: '', PORT: '',

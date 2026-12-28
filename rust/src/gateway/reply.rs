@@ -104,7 +104,7 @@ fn decode(raw: Vec<u8>, encoding: &str, limit: usize) -> Result<Bytes, Refused> 
     let encoding = encoding.trim().to_ascii_lowercase();
     let known = ["gzip", "deflate", "br", "zstd"].into_iter().find(|e| *e == encoding);
     // Some clients compress without a header.
-    let kind = known.or_else(|| match raw.as_slice() {
+    let kind = known.or(match raw.as_slice() {
         [0x28, 0xb5, 0x2f, 0xfd, ..] => Some("zstd"),
         [0x1f, 0x8b, ..] => Some("gzip"),
         _ => None,
@@ -274,7 +274,7 @@ fn count(text: &str) -> Option<(u64, &str)> {
         });
         if let Some(unit) = unit.filter(|_| !text[end + 1..].starts_with(|c: char| c.is_ascii_lowercase())) {
             let n = (text[..end].parse::<f64>().ok()? * unit).round();
-            return (n >= 1.0 && n <= 9_007_199_254_740_991.0).then(|| (n as u64, &text[end + 1..]));
+            return (1.0..=9_007_199_254_740_991.0).contains(&n).then(|| (n as u64, &text[end + 1..]));
         }
     }
     let ends_here = |t: &str| digits(t.strip_prefix(['.', ',']).unwrap_or(t)) == 0;

@@ -25,17 +25,17 @@ fn env_path(name: &str) -> Option<PathBuf> {
 
 impl Paths {
     /// The rules of `resolveDataDir` in state.mjs: the Node commands must find the same files.
-    pub fn from_env() -> Result<Self, String> {
-        let root = env_path("LLM_SWITCHER_ROOT").ok_or("LLM_SWITCHER_ROOT must name the folder that holds switch.mjs and ui.html")?;
+    pub fn new(root: &str) -> Self {
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.into());
         let data = env_path("LLM_SWITCHER_HOME").unwrap_or_else(|| {
             if root.join(".git").exists() { root.clone() } else { std::env::home_dir().unwrap_or_default().join(".llm-switcher") }
         });
         let _ = fs::create_dir_all(&data);
         let config = env_path("LLM_SWITCHER_CONFIG").unwrap_or_else(|| data.join("config.json"));
-        Ok(Self { root, config, state: env_path("LLM_SWITCHER_STATE_DIR").unwrap_or(data) })
+        Self { root, config, state: env_path("LLM_SWITCHER_STATE_DIR").unwrap_or(data) }
     }
 
-    fn beside_config(&self, name: &str) -> PathBuf {
+    pub fn beside_config(&self, name: &str) -> PathBuf {
         self.config.parent().unwrap_or(Path::new(".")).join(name)
     }
 
@@ -88,12 +88,14 @@ struct Loaded {
     error: Option<String>,
 }
 
+type Migrate = fn(&Paths) -> Result<(), String>;
+
 /// config.json, read again when the file changes. A file that does not parse keeps the last good copy.
 pub struct Store {
     pub paths: Paths,
     loaded: Mutex<Loaded>,
     /// Rewrites a config of an older release. The rules are in state.mjs only.
-    migrate: Box<dyn Fn(&Paths) -> Result<(), String> + Send + Sync>,
+    migrate: Migrate,
 }
 
 fn signature(file: &Path) -> Result<String, String> {
@@ -124,8 +126,8 @@ fn read(file: &Path) -> Result<Value, String> {
 }
 
 impl Store {
-    pub fn new(paths: Paths, migrate: impl Fn(&Paths) -> Result<(), String> + Send + Sync + 'static) -> Self {
-        Self { paths, loaded: Mutex::default(), migrate: Box::new(migrate) }
+    pub fn new(paths: Paths, migrate: Migrate) -> Self {
+        Self { paths, loaded: Mutex::default(), migrate }
     }
 
     pub fn load(&self) -> Option<Arc<Value>> {

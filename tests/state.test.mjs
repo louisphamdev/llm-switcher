@@ -1,6 +1,7 @@
 // Unit tests for state.mjs (pure functions only, no flag/env file writes).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import './own-certs.mjs';
 import {
   getActiveMap, setTargetProfile, activateProfile, deactivateProfile, deleteProfile,
   computeLaunchState, findProfileKey, isValidProfileKey, resolvePort, redactConfig, MASKED_KEY,
@@ -254,7 +255,7 @@ test('every active tool is routed through the interceptor with only the variable
   assert.equal(claudeEnv.NODE_EXTRA_CA_CERTS, undefined,
     'the shim decides the claude CA at launch, when it knows the user CA (R2)');
   assert.equal(codexEnv.NODE_EXTRA_CA_CERTS, undefined);
-  assert.match(codexEnv.CODEX_CA_CERTIFICATE, /blindfold[\\/]certs[\\/]ca\.pem$/);
+  assert.equal(codexEnv.CODEX_CA_CERTIFICATE, path.join(process.env.LLM_SWITCHER_BLINDFOLD_CERTS, 'ca.pem'));
 
   // Nothing in either file names an endpoint or a model: that is the whole point of
   // standing in the middle of the network instead of reconfiguring the tools (R1, R2).
@@ -273,7 +274,7 @@ test('every active tool is routed through the interceptor with only the variable
   // The launcher needs the port and the CA path as data, so that `switch` can start
   // the interceptor and refuse to activate when the certificate is missing.
   assert.equal(st.blindfold.port, 3457);
-  assert.match(st.blindfold.ca, /blindfold[\\/]certs[\\/]ca\.pem$/);
+  assert.equal(st.blindfold.ca, codexEnv.CODEX_CA_CERTIFICATE);
   // R3b: host and prefix are gone — the interceptor answers on a fixed host table — so what the
   // launcher hands it instead is the tool set, sorted so two runs produce the same argument.
   assert.equal(st.blindfold.activeTools, 'claude,codex');

@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stopChild, reapDir, reapDirSync, onAbnormalExit } from './helpers.mjs';
+import { spawnGateway } from './gateway-process.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -139,7 +140,7 @@ export async function startDashboardFixture() {
     await new Promise(r => setTimeout(r, 100));
   }
 
-  proxy = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(port)], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  proxy = spawnGateway(['--port', String(port)], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   proxy.stdout.on('data', d => { log += d; });
   proxy.stderr.on('data', d => { log += d; });

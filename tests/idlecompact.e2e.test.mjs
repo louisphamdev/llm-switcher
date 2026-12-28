@@ -5,10 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { spawnGateway } from './gateway-process.mjs';
 
-const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 async function unusedPort() {
   const server = http.createServer(); await listen(server); const port = server.address().port;
@@ -72,7 +70,7 @@ async function fixture(t, { model = '', codex = false } = {}) {
   const nativeMtimes = nativeFiles.map(file => fs.statSync(path.join(nativeDir, file)).mtimeMs);
   let child, logs = '';
   const start = async () => {
-    child = spawn(process.execPath, [path.join(root, 'proxy.mjs'), '--port', String(port)], {
+    child = spawnGateway(['--port', String(port)], {
       env: { ...process.env, LLM_SWITCHER_CONFIG: config, LLM_SWITCHER_STATE_DIR: dir,
         LLM_SWITCHER_PORT: '', LLM_SWITCHER_REGISTRY_URL: 'http://127.0.0.1:9/',
         CODEX_HOME: nativeDir, CLAUDE_CONFIG_DIR: nativeDir }, stdio: ['ignore', 'pipe', 'pipe'],

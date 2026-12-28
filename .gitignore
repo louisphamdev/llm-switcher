@@ -33,6 +33,9 @@ gateway.port
 # blindfold --capture writes request and response bodies verbatim
 captures/
 
+# The Rust gateway of this installation. The service and the CLI start it in place of proxy.mjs.
+/bin/
+
 # archify visual-check writes evidence sidecars next to the diagram it checked
 docs/diagrams/*.visual-check.*
 docs/audit/

@@ -1,6 +1,6 @@
-// The admin API: everything under /api/ that reads or writes the configuration. The gateway answers
-// it in its own process. The Rust gateway starts admin-worker.mjs for one request instead, so this
-// code, and state.mjs behind it, hold no memory there.
+// The admin API: everything under /api/ that reads or writes the configuration. proxy.mjs answers it in
+// its own process. The Rust gateway runs admin-worker.mjs while somebody uses it, so this code, and
+// state.mjs behind it, hold no memory there for the rest of the day.
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import {
@@ -65,6 +65,31 @@ export function reconcile(cfg) {
     else if (r.action === 'started') console.log('[llm-switcher:blindfold] interceptor started');
     return r;
   });
+}
+
+/** What a gateway does once it listens. */
+export async function startup() {
+  // A service start or a restart on a new port finds env-codex.* already pointing at the interceptor.
+  const cfg = loadConfig();
+  if (getMigrationCollision()) {
+    console.error('[llm-switcher] Skipping reconcile: a configuration migration collision blocks writes.');
+  } else if (cfg && !getConfigLoadError()) {
+    await serialized(() => reconcile(cfg));
+  }
+  await refreshCatalog(STATE_DIR).catch(() => {});
+}
+
+/** --autoupdate is on the service command line: each logon starts the newest release. True when there
+ * is new code on the disk. */
+export async function updateAtStart() {
+  try {
+    const r = await applyUpdate({ logger: (msg) => console.log(`[llm-switcher:autoupdate] ${msg}`) });
+    console.log(`[llm-switcher:autoupdate] ${r.reason}`);
+    return Boolean(r.updated);
+  } catch (err) {
+    console.warn(`[llm-switcher:autoupdate] ${err.message} Starting the installed version.`);
+    return false;
+  }
 }
 
 // Returns what the caller must show: removed settings.json values, and a blindfold failure.

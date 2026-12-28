@@ -14,6 +14,13 @@ export function sendJson(res, status, obj, headers = {}) {
   res.end(JSON.stringify(obj));
 }
 
+/** The answer to a request whose handler threw. */
+export function answerFailure(res, err) {
+  console.error('[llm-switcher] Unhandled request error:', err);
+  if (!res.headersSent) sendJson(res, err.status || 500, { error: { message: `Gateway error: ${err.message}` } });
+  else try { res.end(); } catch {}
+}
+
 export function sendSSE(res, event, data) {
   // event=null -> raw `data:` line (OpenAI Chat / Vertex clients).
   if (event) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);

@@ -4,10 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { openResponsesWs } from './ws-client.mjs';
-const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+import { spawnGateway } from './gateway-process.mjs';
 const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 // Every temp directory goes once more after the file, so a setup that fails early leaves none behind.
 const made = [];
@@ -34,7 +32,7 @@ async function fixture(t) {
   const config = path.join(dir, 'config.json'); fs.writeFileSync(config, JSON.stringify({ port, profiles: {
     p1: { name: 'Offline', mode: 'convert', outFormat: 'openai-chat', baseURL: `http://127.0.0.1:${up.address().port}/v1`, apiKey: 'fixture-only' }
   } }));
-  const child = spawn(process.execPath, [path.join(root, 'proxy.mjs')], { env: { ...process.env,
+  const child = spawnGateway([], { env: { ...process.env,
     LLM_SWITCHER_CONFIG: config, LLM_SWITCHER_STATE_DIR: dir, LLM_SWITCHER_PORT: '', LLM_SWITCHER_REGISTRY_URL: 'http://127.0.0.1:9/' }, stdio: ['ignore', 'pipe', 'pipe'] });
   let logs = ''; child.stdout.on('data', b => logs += b); child.stderr.on('data', b => logs += b);
   t.after(async () => {

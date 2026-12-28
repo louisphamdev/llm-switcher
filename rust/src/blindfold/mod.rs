@@ -40,7 +40,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use self::capture::{Capture, Exchange, WsCapture};
 use crate::args::{Args, parse_port};
 use crate::config::derive_active_tools;
-use crate::net::{client_tls, connect_any};
+use crate::net::{client_tls, connect_any, serve_until};
 use crate::wsframe::negotiates_deflate;
 
 const IDLE: Duration = Duration::from_secs(120);
@@ -66,14 +66,14 @@ pub struct Options {
     /// The gateway runs it, so nobody may stop it with a signal.
     pub embedded: bool,
     pub verbose: bool,
-    capture: Option<Arc<Capture>>,
-    resolve: Vec<(String, SocketAddr)>,
+    pub capture: Option<Arc<Capture>>,
+    pub resolve: Vec<(String, SocketAddr)>,
 }
 
 /// An interceptor that listens. To drop it ends its connections too, as the end of a process would.
 pub struct Running {
     accept: JoinHandle<()>,
-    _alive: watch::Sender<()>,
+    leaving: watch::Sender<bool>,
 }
 
 impl Drop for Running {
@@ -83,10 +83,11 @@ impl Drop for Running {
 }
 
 impl Running {
-    /// Frees the port. The open connections go on for as long as this value lives.
+    /// Frees the port. Requests in progress and tunnels go on for as long as this value lives.
     pub async fn stop_listening(&mut self) {
         self.accept.abort();
         let _ = (&mut self.accept).await;
+        self.leaving.send_replace(true);
     }
 }
 
@@ -105,8 +106,8 @@ struct Interceptor {
     refused: Mutex<HashSet<String>>,
     acceptor: TlsAcceptor,
     connector: TlsConnector,
-    /// Closed when the interceptor stops.
-    alive: watch::Receiver<()>,
+    /// True when the port is free again, and closed when the interceptor stops.
+    leaving: watch::Receiver<bool>,
 }
 
 pub fn run(args: &Args) -> i32 {
@@ -158,7 +159,7 @@ pub async fn start(options: Options) -> Result<Running, String> {
     let (acceptor, connector) = tls(&options.certs)?;
     let mut active: Vec<String> = options.active_tools.split(',').map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
     active.sort();
-    let (sender, alive) = watch::channel(());
+    let (sender, leaving) = watch::channel(false);
     let this = Arc::new(Interceptor {
         port: options.port,
         embedded: options.embedded,
@@ -173,7 +174,7 @@ pub async fn start(options: Options) -> Result<Running, String> {
         refused: Mutex::default(),
         acceptor,
         connector,
-        alive,
+        leaving,
     });
     let listener = TcpListener::bind(("127.0.0.1", this.port)).await.map_err(|e| format!("cannot listen on {}: {e}", this.port))?;
     println!("[blindfold] proxy on http://127.0.0.1:{}", this.port);
@@ -197,7 +198,7 @@ pub async fn start(options: Options) -> Result<Running, String> {
             }
         }
     });
-    Ok(Running { accept, _alive: sender })
+    Ok(Running { accept, leaving: sender })
 }
 
 fn parse_resolve(value: &str) -> Result<(String, SocketAddr), String> {
@@ -280,10 +281,11 @@ impl Interceptor {
 
     /// Runs a connection until it ends, or until the interceptor stops.
     fn spawn(&self, connection: impl Future<Output = ()> + Send + 'static) {
-        let mut alive = self.alive.clone();
+        let mut leaving = self.leaving.clone();
         tokio::spawn(async move {
             tokio::select! {
-                _ = alive.changed() => {}
+                // Only a closed channel ends this wait.
+                _ = leaving.wait_for(|_| false) => {}
                 () = connection => {}
             }
         });
@@ -303,7 +305,7 @@ impl Interceptor {
             let this = this.clone();
             async move { Ok::<_, Infallible>(this.proxy_request(request).await) }
         });
-        if let Err(err) = http1().serve_connection(TokioIo::new(stream), service).with_upgrades().await {
+        if let Err(err) = serve_until(http1().serve_connection(TokioIo::new(stream), service).with_upgrades(), self.leaving.clone()).await {
             self.log(|| format!("client error: {err}"));
         }
     }
@@ -418,7 +420,7 @@ impl Interceptor {
             let (this, host) = (this.clone(), host.clone());
             async move { Ok::<_, Infallible>(this.intercepted_request(request, &host).await) }
         });
-        if let Err(err) = http1().serve_connection(TokioIo::new(tls), service).with_upgrades().await {
+        if let Err(err) = serve_until(http1().serve_connection(TokioIo::new(tls), service).with_upgrades(), self.leaving.clone()).await {
             self.log(|| format!("client error: {err}"));
         }
     }

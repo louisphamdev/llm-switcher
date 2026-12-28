@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { routeEvidence } from '../shim.mjs';
+import { spawnGateway } from './gateway-process.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -32,7 +33,7 @@ async function mcpCall(t, env, calls) {
   const childEnv = { ...process.env, LLM_SWITCHER_CONFIG: cfgPath, LLM_SWITCHER_STATE_DIR: dir, CLAUDE_CONFIG_DIR: claudeDir, LLM_SWITCHER_PORT: '', ANTHROPIC_BASE_URL: '' };
   let gateway = null;
   if (env.START_GATEWAY) {
-    gateway = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(JSON.parse(cfgJson).port)], {
+    gateway = spawnGateway(['--port', String(JSON.parse(cfgJson).port)], {
       env: { ...childEnv, PORT: '' }, stdio: ['ignore', 'pipe', 'pipe']
     });
     let glog = '';

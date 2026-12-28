@@ -12,6 +12,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { assertValidAnthropicEvents } from './helpers.mjs';
+import { spawnGateway } from './gateway-process.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -147,7 +148,7 @@ before(async () => {
   };
   fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(cfg, null, 2));
 
-  proxy = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(proxyPort)], {
+  proxy = spawnGateway(['--port', String(proxyPort)], {
     env: {
       ...process.env,
       LLM_SWITCHER_CONFIG: path.join(tmpDir, 'config.json'),

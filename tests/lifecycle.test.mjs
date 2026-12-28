@@ -14,6 +14,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runsRust, spawnGateway } from './gateway-process.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const POSIX = process.platform !== 'win32';
@@ -90,7 +91,7 @@ function runSwitch(ws, args) {
 }
 
 async function startGateway(ws, gwPort) {
-  const child = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(gwPort)], { env: envFor(ws), stdio: 'ignore' });
+  const child = spawnGateway(['--port', String(gwPort)], { env: envFor(ws), stdio: 'ignore' });
   for (let i = 0; i < 50; i++) {
     try { if ((await fetch(`http://127.0.0.1:${gwPort}/health`)).ok) return child; } catch {}
     await new Promise(r => setTimeout(r, 100));
@@ -243,15 +244,19 @@ test('the gateway owns the interceptor: dashboard changes, a lost interceptor an
     st = await waitFor(async () => { const s = await bfState(); return s.activeTools === 'codex' && s; });
     assert.equal(st.activeTools, 'codex');
 
-    // 3. the interceptor dies; a sync brings it back
-    process.kill(st.pid, 'SIGTERM');
-    await waitFor(async () => (await bfState()).state === 'free');
+    // 3. the interceptor dies; a sync brings it back. The Rust gateway runs it in its own process.
+    assert.equal(st.embedded, runsRust);
+    assert.equal(st.pid === gw.pid, runsRust);
+    if (!runsRust) {
+      process.kill(st.pid, 'SIGTERM');
+      await waitFor(async () => (await bfState()).state === 'free');
+    }
     const sync = await api(ws, gwPort, '/api/blindfold/sync', {});
     assert.equal(sync.ok, true, JSON.stringify(sync));
     assert.equal((await bfState()).state, 'ours');
 
     // 4. reboot case: interceptor and gateway gone, the gateway starts again on its own
-    process.kill((await bfState()).pid, 'SIGTERM');
+    if (!runsRust) process.kill((await bfState()).pid, 'SIGTERM');
     gw.kill();
     await waitFor(async () => (await bfState()).state === 'free');
     gw = await startGateway(ws, gwPort);
@@ -406,7 +411,7 @@ test('a dashboard change never overwrites a config.json that another process sav
       // R3: the proof signs the active tool set, not a host and a prefix.
       const activeTools = s.deriveActiveTools(s.loadConfig()).join(',');
       const f = { role: 'blindfold', port, pid: process.pid, gatewayPort: ${gwPort}, activeTools };
-      res.end(JSON.stringify({ proxy: 'llm-switcher-blindfold', port, pid: process.pid, gatewayPort: f.gatewayPort, activeTools: f.activeTools, proof: s.identityProof(nonce, f) }));
+      res.end(JSON.stringify({ proxy: 'llm-switcher-blindfold', port, pid: process.pid, gatewayPort: f.gatewayPort, activeTools: f.activeTools, embedded: ${runsRust}, proof: s.identityProof(nonce, f) }));
     }, 1000)).listen(port, '127.0.0.1');
   `], { env: envFor(ws), stdio: 'ignore' });
   let gw;
@@ -437,7 +442,7 @@ test('a dashboard change never overwrites a config.json that another process sav
 
 // An interceptor that comes up after the 5 s wait was neither recorded nor stopped, so it ran on with
 // nothing able to find it (follow-up racer, next-time note).
-test('reconcile stops an interceptor that comes up too late instead of leaving it unrecorded', { skip: !HAS_OPENSSL && 'posix + openssl' }, async () => {
+test('reconcile stops an interceptor that comes up too late instead of leaving it unrecorded', { skip: runsRust ? 'the Rust gateway starts no process' : !HAS_OPENSSL && 'posix + openssl' }, async () => {
   const ws = makeWorkspace({ certs: true });
   const gwPort = await freePort();
   const bfPort = await freePort();
@@ -447,7 +452,7 @@ test('reconcile stops an interceptor that comes up too late instead of leaving i
   const binary = process.env.LLM_SWITCHER_BLINDFOLD_BIN;
   const slowBinary = path.join(ws.dir, 'slow-interceptor');
   if (binary) fs.writeFileSync(slowBinary, `#!/bin/sh\nsleep 7\nexec '${binary}' "$@"\n`, { mode: 0o755 });
-  const gw = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(gwPort)], { env: { ...envFor(ws), NODE_OPTIONS: slow, LLM_SWITCHER_BLINDFOLD_BIN: binary ? slowBinary : '' }, stdio: 'ignore' });
+  const gw = spawnGateway(['--port', String(gwPort)], { env: { ...envFor(ws), NODE_OPTIONS: slow, LLM_SWITCHER_BLINDFOLD_BIN: binary ? slowBinary : '' }, stdio: 'ignore' });
   try {
     await new Promise(r => setTimeout(r, 13000));
     const state = await probe(ws, `s.probeBlindfold(${bfPort})`);

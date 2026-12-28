@@ -18,6 +18,7 @@ import {
   PROBE_FORMATS, probeVariants, probeRequest, probeModels, runProbe
 } from '../contract.mjs';
 import { contractLabSettings, MASKED_KEY } from '../state.mjs';
+import { spawnGateway } from './gateway-process.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -331,7 +332,7 @@ async function startProxy(name, contractLab) {
     ...(contractLab ? { contractLab } : {})
   };
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg, null, 2));
-  const child = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(port)], {
+  const child = spawnGateway(['--port', String(port)], {
     env: { ...process.env, LLM_SWITCHER_CONFIG: path.join(dir, 'config.json'), LLM_SWITCHER_STATE_DIR: dir, CLAUDE_CONFIG_DIR: path.join(dir, 'claude'), LLM_SWITCHER_PORT: '' },
     stdio: ['ignore', 'pipe', 'pipe']
   });

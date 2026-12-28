@@ -269,7 +269,7 @@ async function handleToolCall(name, args) {
 
     const rendered = slice.map((l, i) => {
       return [
-        `#${i + 1} [${l.timestamp}] ${l.status} (${l.duration}ms) — ${l.clientFormat} ➔ ${l.outFormat}`,
+        `#${i + 1} [${new Date(l.timestamp).toLocaleTimeString()}] ${l.status} (${l.duration}ms) — ${l.clientFormat} ➔ ${l.outFormat}`,
         `   Model: ${l.model}`,
         `   Tokens: prompt=${l.tokens?.prompt || 0} | output=${l.tokens?.completion || 0} | thinking=${l.thinkingChars || 0} chars`,
         `   Prompt: ${l.requestPreview ? l.requestPreview.slice(0, 150) : '(empty)'}`,

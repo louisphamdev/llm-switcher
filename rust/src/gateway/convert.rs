@@ -219,6 +219,11 @@ fn refuse(status: u16, message: impl Into<String>) -> Refused {
     Refused { status, message: message.into() }
 }
 
+/// No model means the main one of the profile. Another type is a mistake of the client.
+pub fn check_model(payload: &Value) -> Result<(), &'static str> {
+    if payload["model"].is_null() || payload["model"].is_string() { Ok(()) } else { Err("model must be a string") }
+}
+
 async fn serve(gateway: &Arc<Gateway>, format: ClientFormat, call: Call, body: Bytes) -> Result<Reply, Refused> {
     let name = format_name(format);
     let config = gateway.store.load().ok_or_else(|| refuse(500, gateway.not_loaded()))?;
@@ -230,6 +235,7 @@ async fn serve(gateway: &Arc<Gateway>, format: ClientFormat, call: Call, body: B
     if !payload.is_object() {
         return Err(refuse(400, format!("Cannot parse {name} request: the body is not an object")));
     }
+    check_model(&payload).map_err(|e| refuse(400, e))?;
     // Claude Code keeps a thread on the server when it can. On this error it sends the whole history.
     if format == ClientFormat::Anthropic && js::truthy(&payload["thread"]) {
         let error = json!({ "type": "invalid_request_error", "message": "Message threads (tether) are not supported by this upstream gateway.", "error_code": "thread_unsupported_request" });

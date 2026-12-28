@@ -12,6 +12,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 use super::convert::{self, Call};
 use super::reply::{MAX_API_BODY, MAX_BODY, Reply, answer, client_error, discard, json_reply, read_body};
@@ -19,9 +20,9 @@ use super::request::{self, TOKEN_HEADER, header, out_format, out_name};
 use super::{Gateway, codeassist, store, websocket, windows};
 use crate::formats::ClientFormat;
 use crate::js;
-use crate::net::full;
+use crate::net::{full, serve_until};
 
-pub async fn serve(gateway: Arc<Gateway>, stream: TcpStream) {
+pub async fn serve(gateway: Arc<Gateway>, stream: TcpStream, leaving: watch::Receiver<bool>) {
     let _ = stream.set_nodelay(true);
     let service = service_fn(move |request| {
         let gateway = gateway.clone();
@@ -30,7 +31,7 @@ pub async fn serve(gateway: Arc<Gateway>, stream: TcpStream) {
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(60)).max_headers(200);
     // An error here is a client that left or sent no HTTP. The turn that it cut is in the request log.
-    let _ = http.serve_connection(TokioIo::new(stream), service).with_upgrades().await;
+    let _ = serve_until(http.serve_connection(TokioIo::new(stream), service).with_upgrades(), leaving).await;
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -93,6 +94,10 @@ async fn route(gateway: &Arc<Gateway>, mut request: Request<Incoming>) -> Reply 
             discard(body);
             json_reply(401, &json!({ "error": "Unauthorized: send the x-llm-switcher-token header. Open the dashboard with `switch ui`." }))
         }
+        "/_control/interceptor" if posts && gateway.is_admin(&parts.headers) => match read_body(body, &parts.headers, MAX_API_BODY).await {
+            Ok(body) => json_reply(200, &gateway.set_interceptor(&js::parse(&body).unwrap_or_default()).await),
+            Err(refused) => json_reply(refused.status, &json!({ "ok": false, "error": refused.message })),
+        },
         "/messages/count_tokens" if posts => match read_body(body, &parts.headers, MAX_BODY).await {
             Ok(body) => convert::count_tokens(gateway, call(parts), body).await,
             Err(refused) => json_reply(refused.status, &json!({ "error": { "message": format!("Gateway error: {}", refused.message) } })),

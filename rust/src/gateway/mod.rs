@@ -6,6 +6,7 @@ mod contract;
 mod convert;
 mod goalcheck;
 mod idle;
+mod interceptor;
 mod reply;
 mod request;
 mod server;
@@ -20,8 +21,9 @@ use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 use crate::args::Args;
 use crate::js;
@@ -43,6 +45,7 @@ pub struct Gateway {
     lab: Arc<contract::Lab>,
     google: codeassist::Google,
     worker: Arc<worker::Worker>,
+    interceptor: interceptor::Slot,
     admin_token: String,
     requests: Log,
     goals: Log,
@@ -93,7 +96,8 @@ pub fn run(args: &Args) -> i32 {
 }
 
 async fn serve(args: &Args) -> Result<i32, String> {
-    let paths = store::Paths::from_env()?;
+    let root = args.get("root").ok_or("--root must name the folder that holds switch.mjs and ui.html")?;
+    let paths = store::Paths::new(root);
     let admin_token = store::ensure_secret(&paths.admin_token())?;
     // The key of the agy relay. Each proof reads the file, so no copy stays here.
     store::ensure_secret(&paths.gateway_secret())?;
@@ -112,7 +116,8 @@ async fn serve(args: &Args) -> Result<i32, String> {
         idle: idle::Cache::new(&store.paths.state),
         lab: contract::Lab::new(store.clone(), client.clone()),
         google: codeassist::Google::from_env(),
-        worker: worker::Worker::new(client.clone(), &store.paths, port),
+        worker: worker::Worker::new(client.clone(), &store.paths, port, &admin_token),
+        interceptor: Default::default(),
         admin_token,
         requests: Log::default(),
         goals: Log::default(),
@@ -121,8 +126,8 @@ async fn serve(args: &Args) -> Result<i32, String> {
         client,
     });
     // --autoupdate is on the command line of the service: each logon starts the newest release.
-    if args.has("autoupdate") && gateway.worker.job("autoupdate", &Value::Null).await == worker::UPDATED {
-        return hand_over(None).await;
+    if args.has("autoupdate") && gateway.worker.job("autoupdate", &json!({})).await["updated"] == true {
+        return hand_over().await;
     }
 
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| match error.kind() {
@@ -134,15 +139,26 @@ async fn serve(args: &Args) -> Result<i32, String> {
     println!("[llm-switcher] Server running on http://127.0.0.1:{port}");
     println!("[llm-switcher] Web UI available at: http://127.0.0.1:{port}/ui (open it with `switch ui`)");
     println!("[llm-switcher] Endpoints: /v1/messages (Claude Code) | /v1/responses (Codex)");
-    // The launch files and the interceptor follow the config, also after a change without the gateway.
     let starter = gateway.clone();
-    tokio::spawn(async move { starter.worker.job("startup", &Value::Null).await });
+    tokio::spawn(async move {
+        // The tools reach no host without it, so it does not wait for Node.
+        starter.start_recorded_interceptor().await;
+        // It follows the config, which can have changed while no gateway ran.
+        starter.worker.job("startup", &json!({})).await;
+    });
 
+    let (leaving, open) = watch::channel(false);
     loop {
         tokio::select! {
-            () = gateway.worker.updated.notified() => return hand_over(Some(listener)).await,
+            () = gateway.worker.updated.notified() => {
+                drop(listener);
+                // A client that keeps an idle connection must reach the new gateway with its next request.
+                leaving.send_replace(true);
+                gateway.interceptor.free_port().await;
+                return hand_over().await;
+            }
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => drop(tokio::spawn(server::serve(gateway.clone(), stream))),
+                Ok((stream, _)) => drop(tokio::spawn(server::serve(gateway.clone(), stream, open.clone()))),
                 // Out of file descriptors, for one: wait for some to close.
                 Err(error) => {
                     eprintln!("[llm-switcher:ERROR] {error}");
@@ -155,8 +171,7 @@ async fn serve(args: &Args) -> Result<i32, String> {
 
 /// Starts the new code as a child, which takes the port. This process ends its open streams and then
 /// waits as the parent, so a service manager keeps the pid that it started.
-async fn hand_over(listener: Option<TcpListener>) -> Result<i32, String> {
-    drop(listener);
+async fn hand_over() -> Result<i32, String> {
     let program = std::env::current_exe().map_err(|e| e.to_string())?;
     let arguments = std::env::args_os().skip(1).filter(|a| a != "--autoupdate");
     let mut child = tokio::process::Command::new(program).args(arguments).kill_on_drop(true).spawn().map_err(|e| format!("cannot start the new version: {e}"))?;
@@ -172,8 +187,6 @@ async fn hand_over(listener: Option<TcpListener>) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]

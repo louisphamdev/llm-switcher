@@ -22,6 +22,7 @@ import https from 'node:https';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawnGateway } from './gateway-process.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'llmsw-e2e-'));
@@ -172,7 +173,7 @@ async function startInterceptor({ port, gatewayPort, config, upstreamPort }) {
 }
 
 async function startGateway(t, port, cfgPath) {
-  const child = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(port)], {
+  const child = spawnGateway(['--port', String(port)], {
     env: {
       ...process.env, LLM_SWITCHER_CONFIG: cfgPath, LLM_SWITCHER_STATE_DIR: TMP,
       CLAUDE_CONFIG_DIR: path.join(TMP, 'claude'), LLM_SWITCHER_PORT: '', PORT: ''

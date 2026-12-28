@@ -5520,7 +5520,7 @@ npm uninstall -g llm-switcher  # Gỡ bỏ package npm (nếu cài qua npm)</pre
           item.innerHTML = `
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
               <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
-                <span class="mono faint" style="font-size:0.75rem;">${escapeHtml(l.timestamp)}</span>
+                <span class="mono faint" style="font-size:0.75rem;">${new Date(l.timestamp).toLocaleTimeString()}</span>
                 <span class="badge ${isErr ? 'err' : 'ok'}">${escapeHtml(l.status)} ${escapeHtml(l.method || 'POST')}</span>
                 <strong class="mono" style="font-size:0.85rem; color:var(--fg);">${escapeHtml(l.path || '/v1/messages')}</strong>
                 <span class="badge accent">${escapeHtml(l.client || 'Client')}</span>

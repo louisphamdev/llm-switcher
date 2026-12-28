@@ -13,7 +13,7 @@ fn main() {
             0
         }
         _ => {
-            eprintln!("usage: llm-switcher gateway [--port N] [--autoupdate]");
+            eprintln!("usage: llm-switcher gateway --root DIR [--port N] [--autoupdate]");
             eprintln!("       llm-switcher blindfold [--port N] [--gateway-port N] --config FILE --certs DIR --token-file FILE");
             2
         }

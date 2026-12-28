@@ -7,11 +7,9 @@ import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { openResponsesWs } from './ws-client.mjs';
+import { spawnGateway } from './gateway-process.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const AGY_UA = 'antigravity/cli/1.2.14 (aidev_client; os_type=windows; arch=amd64; cl=990662481; auth_method=consumer)';
 const CODEX_UA = 'codex_cli_rs/0.160.0 (Windows 10.0.26300; x86_64) WindowsTerminal';
 
@@ -204,7 +202,7 @@ before(async () => {
     }
   };
   fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(cfg, null, 2));
-  proxy = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(proxyPort)], {
+  proxy = spawnGateway(['--port', String(proxyPort)], {
     env: {
       ...process.env,
       LLM_SWITCHER_CONFIG: path.join(tmpDir, 'config.json'),
@@ -228,7 +226,7 @@ before(async () => {
 // Another gateway on the same config, with its own environment.
 async function startGateway(env) {
   const port = await freePort();
-  const child = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(port)], {
+  const child = spawnGateway(['--port', String(port)], {
     env: {
       ...process.env,
       LLM_SWITCHER_CONFIG: path.join(tmpDir, 'config.json'),

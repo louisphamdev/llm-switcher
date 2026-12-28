@@ -21,11 +21,10 @@ import {
   suggestedRcFiles, auditRunningProcesses
 } from './shim.mjs';
 import {
-  serviceEnv, systemdUnit, launchdPlist, scheduledTaskXml, decodeConsoleText, portFromServiceText, autoupdateFromServiceText, writeServiceFile,
+  gatewayCommand, serviceEnv, systemdUnit, launchdPlist, scheduledTaskXml, decodeConsoleText, portFromServiceText, autoupdateFromServiceText, writeServiceFile,
   serviceRunsAtNormalPriority, serviceRestartsGateway, stableNodeBin
 } from './service.mjs';
 
-const proxyScript = path.join(ROOT_DIR, 'proxy.mjs');
 const superviseScript = path.join(ROOT_DIR, 'supervise.mjs');
 const proxyLogPath = paths.proxyLog;
 const userProfile = os.homedir();
@@ -79,7 +78,8 @@ async function checkProxyRunning(port) {
 
 function startProxyBackground(port) {
   const log = openLog(proxyLogPath);
-  const child = spawn(process.execPath, [proxyScript, '--port', String(port)], {
+  const [program, ...args] = gatewayCommand(ROOT_DIR);
+  const child = spawn(program, [...args, '--port', String(port)], {
     detached: true,
     stdio: ['ignore', log, log],
     windowsHide: true
@@ -738,6 +738,7 @@ function serviceStop(kind) {
 // Writes the service for `port` and (re)starts it, so a running unit picks up the new command line.
 async function installService(port, { autoupdate = true } = {}) {
   const nodeBin = stableNodeBin(process.execPath);
+  const command = gatewayCommand(ROOT_DIR, nodeBin);
   const env = serviceEnv();
   if (process.platform === 'win32') {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-switcher-task-'));
@@ -762,7 +763,7 @@ async function installService(port, { autoupdate = true } = {}) {
   }
   if (process.platform === 'darwin') {
     try {
-      reportBackup(writeServiceFile(LAUNCHD_PLIST, launchdPlist({ nodeBin, script: proxyScript, port, logPath: proxyLogPath, env, autoupdate })));
+      reportBackup(writeServiceFile(LAUNCHD_PLIST, launchdPlist({ command, port, logPath: proxyLogPath, env, autoupdate })));
       try { execFileSync('launchctl', ['unload', LAUNCHD_PLIST], { stdio: 'ignore' }); } catch {}
       execFileSync('launchctl', ['load', LAUNCHD_PLIST], { stdio: 'inherit' });
       console.log('[SUCCESS] Installed and started macOS launchd service.');
@@ -773,7 +774,7 @@ async function installService(port, { autoupdate = true } = {}) {
     }
   }
   try {
-    reportBackup(writeServiceFile(SYSTEMD_UNIT, systemdUnit({ nodeBin, script: proxyScript, port, env, autoupdate })));
+    reportBackup(writeServiceFile(SYSTEMD_UNIT, systemdUnit({ command, port, env, autoupdate })));
     systemctlUser(['daemon-reload'], { stdio: 'inherit' });
     systemctlUser(['enable', 'llm-switcher'], { stdio: 'inherit' });
     systemctlUser(['restart', 'llm-switcher'], { stdio: 'inherit' });

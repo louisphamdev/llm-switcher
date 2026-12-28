@@ -22,13 +22,13 @@ test('serviceEnv passes only the variables that change where the gateway reads a
 });
 
 test('systemd unit quotes the command and carries the environment', () => {
-  const text = systemdUnit({ nodeBin: '/opt/node dir/node', script: '/srv/llm switcher/proxy.mjs', port: 4000, env: [['CLAUDE_CONFIG_DIR', '/home/a b/.claude']] });
+  const text = systemdUnit({ command: ['/opt/node dir/node', '/srv/llm switcher/proxy.mjs'], port: 4000, env: [['CLAUDE_CONFIG_DIR', '/home/a b/.claude']] });
   assert.match(text, /^ExecStart="\/opt\/node dir\/node" "\/srv\/llm switcher\/proxy.mjs" --port 4000$/m);
   assert.match(text, /^Environment="CLAUDE_CONFIG_DIR=\/home\/a b\/.claude"$/m);
   assert.equal(portFromServiceText(text), 4000);
 });
 
-const plist = () => launchdPlist({ nodeBin: '/n', script: '/a&b/proxy.mjs', port: 4001, logPath: '/l<og>', env: [['CLAUDE_CONFIG_DIR', '/x&y']] });
+const plist = () => launchdPlist({ command: ['/n', '/a&b/proxy.mjs'], port: 4001, logPath: '/l<og>', env: [['CLAUDE_CONFIG_DIR', '/x&y']] });
 const taskXml = () => scheduledTaskXml({ nodeBin: 'C:\\Program Files\\nodejs\\node.exe', script: 'C:\\Users\\A & B\\llm-switcher\\proxy.mjs', port: 4002, userId: 'PC\\a&b', systemRoot: 'C:\\Windows' });
 
 test('the plist and the task XML are well-formed', { skip: !HAS_XMLLINT && 'needs xmllint' }, () => {
@@ -66,11 +66,11 @@ test('autoupdate flag is placed into task XML, systemd unit, and launchd plist',
   assert.match(xml, /<Arguments>--headless &quot;node\.exe&quot; &quot;proxy\.mjs&quot; --port 3456 --autoupdate<\/Arguments>/);
   assert.equal(portFromServiceText(xml), 3456);
 
-  const unit = systemdUnit({ nodeBin: '/usr/bin/node', script: '/opt/proxy.mjs', port: 3456, autoupdate: true });
+  const unit = systemdUnit({ command: ['/usr/bin/node', '/opt/proxy.mjs'], port: 3456, autoupdate: true });
   assert.match(unit, /ExecStart="\/usr\/bin\/node" "\/opt\/proxy\.mjs" --port 3456 --autoupdate/);
   assert.equal(portFromServiceText(unit), 3456);
 
-  const plistText = launchdPlist({ nodeBin: '/node', script: '/proxy.mjs', port: 3456, logPath: '/log', autoupdate: true });
+  const plistText = launchdPlist({ command: ['/node', '/proxy.mjs'], port: 3456, logPath: '/log', autoupdate: true });
   assert.match(plistText, /<string>--autoupdate<\/string>/);
   assert.equal(portFromServiceText(plistText), 3456);
 });
@@ -80,8 +80,8 @@ test('the autoupdate flag is read back from each service definition', () => {
   for (const autoupdate of [true, false]) {
     const texts = [
       scheduledTaskXml({ nodeBin: 'node.exe', script: 'proxy.mjs', port: 3456, userId: 'u', autoupdate }),
-      systemdUnit({ nodeBin: '/usr/bin/node', script: '/opt/proxy.mjs', port: 3456, autoupdate }),
-      launchdPlist({ nodeBin: '/node', script: '/proxy.mjs', port: 3456, logPath: '/log', autoupdate })
+      systemdUnit({ command: ['/usr/bin/node', '/opt/proxy.mjs'], port: 3456, autoupdate }),
+      launchdPlist({ command: ['/node', '/proxy.mjs'], port: 3456, logPath: '/log', autoupdate })
     ];
     for (const text of texts) assert.equal(autoupdateFromServiceText(text), autoupdate);
   }
@@ -105,7 +105,7 @@ test('writeServiceFile keeps a hand-edited definition as .bak before it replaces
 test('the launchd job and the scheduled task run the gateway at normal priority', () => {
   assert.match(plist(), /<key>ProcessType<\/key>\s*<string>Interactive<\/string>/);
   assert.match(taskXml(), /<Settings>[\s\S]*<Priority>4<\/Priority>[\s\S]*<\/Settings>/);
-  for (const text of [plist(), taskXml(), systemdUnit({ nodeBin: '/n', script: '/p', port: 1 })]) {
+  for (const text of [plist(), taskXml(), systemdUnit({ command: ['/n', '/p'], port: 1 })]) {
     assert.equal(serviceRunsAtNormalPriority(text), true);
   }
 });
@@ -145,5 +145,5 @@ test('a task that runs the gateway without a supervisor is reported', () => {
   assert.equal(serviceRestartsGateway(task('C:\\llm-switcher\\supervise.mjs')), true);
   assert.equal(portFromServiceText(task('C:\\llm-switcher\\supervise.mjs')), 3456);
   assert.equal(serviceRestartsGateway(plist()), true);
-  assert.equal(serviceRestartsGateway(systemdUnit({ nodeBin: '/n', script: '/p', port: 1 })), true);
+  assert.equal(serviceRestartsGateway(systemdUnit({ command: ['/n', '/p'], port: 1 })), true);
 });

@@ -6,10 +6,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { spawnGateway } from './gateway-process.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = process.env.LLM_SWITCHER_BLINDFOLD_BIN;
 const skip = process.platform !== 'linux' ? 'reads /proc' : !BIN && 'LLM_SWITCHER_BLINDFOLD_BIN is not set';
 const freePort = () => new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => r(port)); }); });
@@ -22,7 +20,7 @@ async function interceptorStartedWith(binary) {
     port, blindfold: { port: bfPort }, activeProfiles: { claude: 'p', codex: null },
     profiles: { p: { name: 'P', tool: 'claude', mode: 'convert', baseURL: 'http://127.0.0.1:9/v1', apiKey: 'k', defaultModels: { opus: 'o' } } }
   }), { mode: 0o600 });
-  const gateway = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(port)], {
+  const gateway = spawnGateway(['--port', String(port)], {
     stdio: 'ignore',
     env: { ...process.env, HOME: dir, LLM_SWITCHER_CONFIG: config, LLM_SWITCHER_STATE_DIR: dir, LLM_SWITCHER_BLINDFOLD_CERTS: path.join(dir, 'certs'), CLAUDE_CONFIG_DIR: path.join(dir, 'claude'), LLM_SWITCHER_PORT: '', PORT: '', LLM_SWITCHER_BLINDFOLD_BIN: binary }
   });

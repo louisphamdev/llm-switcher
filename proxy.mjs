@@ -24,8 +24,7 @@ import {
 } from './windows.mjs';
 import { readUpstreamPayloads } from './upstream-stream.mjs';
 import { compactionResponse, emitCompaction, expandGatewayCompactions, collectCompaction } from './compaction.mjs';
-import { classifyCodexRole, refreshCatalog, checkVersionAndRefresh } from './catalog.mjs';
-import { applyUpdate } from './update.mjs';
+import { classifyCodexRole, checkVersionAndRefresh } from './catalog.mjs';
 import {
   createContractLab, createHalfTap, tapClientWrites, capText, capJson, toolVersionFromUA, finishHalf,
   PROBE_HEADER, TRACE_ID_RE
@@ -38,9 +37,9 @@ import {
   parseEvaluatorVerdict
 } from './goalcheck.mjs';
 import { callJev, resolveJevTarget } from './goalcheck-call.mjs';
-import { MAX_BODY_SIZE, sendJson, sendSSE, readBody, readJsonBody } from './http-io.mjs';
+import { MAX_BODY_SIZE, answerFailure, sendJson, sendSSE, readBody, readJsonBody } from './http-io.mjs';
 import { BLOCKED_PASSTHROUGH, resolveOutFormat, upstreamEndpoint, bifrostUAFor } from './upstream-request.mjs';
-import { serveAdmin, routeApi, serialized, reconcile } from './admin.mjs';
+import { serveAdmin, routeApi, startup, updateAtStart } from './admin.mjs';
 
 const MAX_GOAL_CHECK_LOGS = 64;
 const goalCheckLogs = [];
@@ -74,7 +73,7 @@ const MAX_LOGS = 40;
 function logInspection(entry) {
   requestLogs.push({
     id: `req_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    timestamp: new Date().toLocaleTimeString(),
+    timestamp: Date.now(),
     ...entry
   });
   if (requestLogs.length > MAX_LOGS) {
@@ -1601,14 +1600,7 @@ async function routeLogs(req, res, method, pathname) {
 }
 
 const server = http.createServer((req, res) => {
-  route(req, res).catch(err => {
-    console.error('[llm-switcher] Unhandled request error:', err);
-    if (!res.headersSent) {
-      sendJson(res, err.status || 500, { error: { message: `Gateway error: ${err.message}` } });
-    } else {
-      try { res.end(); } catch {}
-    }
-  });
+  route(req, res).catch(err => answerFailure(res, err));
 });
 
 function encodeWsFrame(data, opcode = 1) {
@@ -2107,32 +2099,11 @@ async function handOver() {
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { child.kill(sig); process.exit(0); });
 }
 
-// --autoupdate is on the service command line: each logon starts the newest release.
-let handedOver = false;
-if (process.argv.includes('--autoupdate')) {
-  try {
-    const r = await applyUpdate({ logger: (msg) => console.log(`[llm-switcher:autoupdate] ${msg}`) });
-    console.log(`[llm-switcher:autoupdate] ${r.reason}`);
-    if (r.updated) {
-      handedOver = true;
-      await handOver();
-    }
-  } catch (err) {
-    console.warn(`[llm-switcher:autoupdate] ${err.message} Starting the installed version.`);
-  }
-}
-
-if (!handedOver) server.listen(PORT, '127.0.0.1', () => {
-  // A service start or a restart on a new port finds env-codex.* already pointing at the interceptor.
-  const cfg = loadConfig();
-  if (getMigrationCollision()) {
-    console.error('[llm-switcher] Skipping reconcile: a configuration migration collision blocks writes.');
-  } else if (cfg && !getConfigLoadError()) {
-    serialized(() => reconcile(cfg));
-  }
+const handedOver = process.argv.includes('--autoupdate') && await updateAtStart();
+if (handedOver) await handOver();
+else server.listen(PORT, '127.0.0.1', () => {
   console.log(`[llm-switcher] Server running on http://127.0.0.1:${PORT}`);
   console.log(`[llm-switcher] Web UI available at: http://127.0.0.1:${PORT}/ui (open it with \`switch ui\`)`);
   console.log(`[llm-switcher] Endpoints: /v1/messages (Claude Code) | /v1/responses (Codex)`);
-  // Asynchronously discover latest tool models in the background without blocking startup
-  refreshCatalog(STATE_DIR).catch(() => {});
+  startup();
 });

@@ -11,6 +11,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { launchBrowser, skipReason } from './cdp.mjs';
+import { spawnGateway } from './gateway-process.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -99,7 +100,7 @@ async function fixture(t, { registryUrl = 'http://127.0.0.1:9/' } = {}) {
       git(publisher, 'push', '-q', 'origin', 'main');
     },
     async start(...extra) {
-      proc = spawn(process.execPath, [path.join(install, 'proxy.mjs'), '--port', String(port), ...extra], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      proc = spawnGateway(['--port', String(port), ...extra], { env, stdio: ['ignore', 'pipe', 'pipe'] }, install);
       proc.stdout.on('data', d => { log += d; });
       proc.stderr.on('data', d => { log += d; });
       return proc;

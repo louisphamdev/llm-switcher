@@ -11,17 +11,25 @@ export function serviceEnv(env = process.env) {
   return SERVICE_ENV_KEYS.filter(k => env[k]).map(k => [k, env[k]]);
 }
 
+/** The command line of the gateway of the installation in `root`, without its port: the Rust build that
+ * LLM_SWITCHER_GATEWAY_BIN names or that is in bin/, or else proxy.mjs. */
+export function gatewayCommand(root, node = process.execPath) {
+  const installed = path.join(root, 'bin', process.platform === 'win32' ? 'llm-switcher.exe' : 'llm-switcher');
+  const binary = process.env.LLM_SWITCHER_GATEWAY_BIN || (fs.existsSync(installed) && installed);
+  return binary ? [binary, 'gateway', '--root', root] : [node, path.join(root, 'proxy.mjs')];
+}
+
 const xmlEscape = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const systemdQuote = (s) => `"${String(s).replace(/(["\\])/g, '\\$1')}"`;
 
-export function systemdUnit({ nodeBin, script, port, env = [], autoupdate = false }) {
-  const args = autoupdate ? `${systemdQuote(script)} --port ${port} --autoupdate` : `${systemdQuote(script)} --port ${port}`;
+// `command` is the program and its first arguments.
+export function systemdUnit({ command, port, env = [], autoupdate = false }) {
   return `[Unit]
 Description=LLM Switcher Local Gateway
 After=network.target
 
 [Service]
-ExecStart=${systemdQuote(nodeBin)} ${args}
+ExecStart=${command.map(systemdQuote).join(' ')} --port ${port}${autoupdate ? ' --autoupdate' : ''}
 ${env.map(([k, v]) => `Environment=${systemdQuote(`${k}=${v}`)}\n`).join('')}Restart=always
 
 [Install]
@@ -31,7 +39,7 @@ WantedBy=default.target
 
 // Every client waits on the gateway, so it must not be throttled when the CPU is busy. launchd throttles
 // the CPU and I/O of a job with no ProcessType; Interactive removes those limits, as for an app.
-export function launchdPlist({ nodeBin, script, port, logPath, env = [], autoupdate = false }) {
+export function launchdPlist({ command, port, logPath, env = [], autoupdate = false }) {
   const envBlock = env.length
     ? `  <key>EnvironmentVariables</key>
   <dict>
@@ -47,8 +55,7 @@ ${env.map(([k, v]) => `    <key>${xmlEscape(k)}</key>\n    <string>${xmlEscape(v
   <string>com.llmswitcher.gateway</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${xmlEscape(nodeBin)}</string>
-    <string>${xmlEscape(script)}</string>
+${command.map(word => `    <string>${xmlEscape(word)}</string>`).join('\n')}
     <string>--port</string>
     <string>${port}</string>
 ${autoupdate ? '    <string>--autoupdate</string>\n' : ''}  </array>

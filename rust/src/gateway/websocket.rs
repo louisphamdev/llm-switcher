@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use super::Gateway;
-use super::convert::{Failed, collect_summary, finish, preview, pump};
+use super::convert::{Failed, check_model, collect_summary, finish, preview, pump};
 use super::reply::{MAX_BODY, Pipe, Reply, responses_code, upstream_message};
 use super::request::{self, Chosen, header, map_model, out_format, out_name};
 use super::store::{codex_public_model, is_safe_model_name};
@@ -203,6 +203,9 @@ impl Session {
 
     async fn turn(&self, mut payload: Value) {
         let model = js::text(&payload["model"]).to_owned();
+        if let Err(error) = check_model(&payload) {
+            return self.failed(&model, error, "invalid_request_error").await;
+        }
         let Some(config) = self.gateway.store.load() else {
             return self.failed(&model, &self.gateway.not_loaded(), "server_error").await;
         };
@@ -227,7 +230,6 @@ impl Session {
         }
         if let Some(fields) = payload.as_object_mut() {
             fields.shift_remove("previous_response_id");
-            fields.shift_remove("type");
         }
         payload["input"] = input.clone().into();
 
@@ -333,6 +335,9 @@ impl Session {
         }
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        if let Some(fields) = payload.as_object_mut() {
+            fields.shift_remove("type");
+        }
         payload["model"] = model.into();
         payload["stream"] = true.into();
         let url = request::bifrost_url(&chosen.profile, ClientFormat::Responses, self.query.as_deref(), true);

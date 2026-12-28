@@ -1772,7 +1772,7 @@ export async function probeBlindfold(port) {
   const activeTools = typeof b.activeTools === 'string' ? b.activeTools : '';
   const proof = identityProof(nonce, { role: 'blindfold', port, pid: b.pid, gatewayPort: b.gatewayPort, activeTools });
   if (proof && b.proof === proof) {
-    return { state: 'ours', pid: b.pid, gatewayPort: b.gatewayPort, activeTools };
+    return { state: 'ours', pid: b.pid, gatewayPort: b.gatewayPort, activeTools, embedded: b.embedded === true };
   }
   const legacy = legacyIdentityProof(nonce, {
     role: 'blindfold', port, pid: b.pid, gatewayPort: b.gatewayPort,
@@ -1797,6 +1797,8 @@ function killVerified(pid) {
 // HTTPS_PROXY in env-codex.* is a hard dependency: with no interceptor behind it, Codex reaches no
 // host at all. The gateway process owns the interceptor and reconcileBlindfold is the only code
 // that starts one; the CLI asks the gateway through POST /api/blindfold/sync.
+// The Rust gateway runs it inside its own process ("embedded"): a signal to that pid would stop the
+// gateway too, so both the start and the stop are a request to the gateway.
 
 const blindfoldScript = path.join(ROOT_DIR, 'blindfold', 'blindfold.mjs');
 export const blindfoldStatePath = path.join(path.dirname(configPath), 'blindfold.json');
@@ -1817,7 +1819,8 @@ const isOurBlindfold = (p) => p.state === 'ours' || p.state === 'legacy-ours';
 async function stopBlindfoldAt(port) {
   const cur = await probeBlindfold(port);
   if (!isOurBlindfold(cur)) return true;
-  killVerified(cur.pid);
+  if (cur.embedded) await askGatewayForInterceptor(cur.gatewayPort, null);
+  else killVerified(cur.pid);
   for (let i = 0; i < 20; i++) {
     await sleep(100);
     if (!isOurBlindfold(await probeBlindfold(port))) return true;
@@ -1948,23 +1951,23 @@ export async function checkBlindfoldTarget(cfg, gatewayPort) {
 const matches = (cur, desired, gatewayPort) =>
   cur.state === 'ours'
   && cur.gatewayPort === gatewayPort
+  && cur.embedded === embeds()
   && String(cur.activeTools || '') === String(desired.activeTools || '');
 
-/**
- * Ask a running interceptor to re-derive its tool set from config.json (Finding 2, Item 7). The
- * body is empty and is read as nothing: a delta is one more thing to get wrong, and the
- * interceptor already owns the config. Authenticated with the admin token, over loopback only.
- * Returns the status code, or null when it could not be reached.
- */
-async function pushActiveTools(port, token) {
+/** True in the admin worker of the Rust gateway. */
+const embeds = () => process.env.LLM_SWITCHER_EMBEDDED === '1';
+
+/** One authenticated request to a process of ours on loopback. The answer, or null when there is none. */
+async function postControl(port, pathname, body) {
+  const token = readAdminToken();
   if (!token) return null;
   return new Promise((resolve) => {
     const req = http.request({
       host: '127.0.0.1',
       port,
-      path: '/_control/active-tools',
+      path: pathname,
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'content-length': 2, 'x-llm-switcher-token': token },
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'x-llm-switcher-token': token },
       timeout: 5000
     }, (res) => {
       const chunks = [];
@@ -1976,9 +1979,21 @@ async function pushActiveTools(port, token) {
     });
     req.on('error', () => resolve(null));
     req.on('timeout', () => { req.destroy(); resolve(null); });
-    // The body is ignored by the interceptor, by design (Finding 4, option (a)).
-    req.end('{}');
+    req.end(body);
   });
+}
+
+/**
+ * Ask a running interceptor to re-derive its tool set from config.json (Finding 2, Item 7). The
+ * body is empty and is read as nothing: a delta is one more thing to get wrong, and the
+ * interceptor already owns the config.
+ */
+const pushActiveTools = (port) => postControl(port, '/_control/active-tools', '{}');
+
+/** `wanted` is { port, certs, activeTools }, or null to stop the interceptor. */
+async function askGatewayForInterceptor(gatewayPort, wanted) {
+  const answer = await postControl(gatewayPort, '/_control/interceptor', JSON.stringify(wanted));
+  return answer || { ok: false, error: `the gateway on port ${gatewayPort} did not answer` };
 }
 
 /**
@@ -2003,7 +2018,7 @@ export async function syncInterceptorTools(cfg, gatewayPort) {
     }[cur.state] || `reports state "${cur.state}"`;
     return { ok: false, error: `the interceptor on port ${port} ${named}` };
   }
-  const ack = await pushActiveTools(port, readAdminToken());
+  const ack = await pushActiveTools(port);
   if (!ack || !Array.isArray(ack.activeTools)) {
     return { ok: false, error: `the interceptor on port ${port} did not accept the active tool set` };
   }
@@ -2031,9 +2046,12 @@ export async function reconcileBlindfold(cfg, gatewayPort) {
     const stopped = await stopRecordedBlindfold();
     if (!stopped.ok) return stopped;
   }
+  const certs = path.dirname(desired.ca);
+  // The Rust gateway starts the interceptor from this record before it asks here.
+  const record = (now, activeTools) => writeBlindfoldState({ pid: now.pid, port: desired.port, gatewayPort, activeTools, ...(embeds() ? { certs } : {}) });
   const cur = await probeBlindfold(desired.port);
   if (matches(cur, desired, gatewayPort)) {
-    writeBlindfoldState({ pid: cur.pid, port: desired.port, gatewayPort, activeTools: desired.activeTools });
+    record(cur, desired.activeTools);
     return { ok: true, action: 'kept' };
   }
   // Finding 2 / Item 7: the tool set is the one thing that changes while the interceptor runs.
@@ -2041,14 +2059,14 @@ export async function reconcileBlindfold(cfg, gatewayPort) {
   // streams undisturbed. What gets confirmed is the list the interceptor says it now holds, not
   // the snapshot this call began with: config.json can change in between, and the process that
   // already read it is the one that is running.
-  if (cur.state === 'ours' && cur.gatewayPort === gatewayPort) {
-    const ack = await pushActiveTools(desired.port, readAdminToken());
+  if (cur.state === 'ours' && cur.gatewayPort === gatewayPort && cur.embedded === embeds()) {
+    const ack = await pushActiveTools(desired.port);
     if (ack && Array.isArray(ack.activeTools)) {
       const want = ack.activeTools.join(',');
       for (let i = 0; i < 20; i++) {
         const now = await probeBlindfold(desired.port);
         if (now.state === 'ours' && String(now.activeTools || '') === want) {
-          writeBlindfoldState({ pid: now.pid, port: desired.port, gatewayPort, activeTools: want });
+          record(now, want);
           return { ok: true, action: 'updated' };
         }
         await sleep(100);
@@ -2061,12 +2079,18 @@ export async function reconcileBlindfold(cfg, gatewayPort) {
     return { ok: false, error: `the interceptor on port ${desired.port} did not stop` };
   }
 
-  const pid = spawnBlindfold(desired, gatewayPort);
+  let pid = 0;
+  if (embeds()) {
+    const started = await askGatewayForInterceptor(gatewayPort, { port: desired.port, certs, activeTools: String(desired.activeTools || '') });
+    if (!started.ok) return started;
+  } else {
+    pid = spawnBlindfold(desired, gatewayPort);
+  }
   for (let i = 0; i < 20; i++) {
-    await sleep(250);
+    await sleep(pid ? 250 : 20);
     const now = await probeBlindfold(desired.port);
     if (matches(now, desired, gatewayPort)) {
-      writeBlindfoldState({ pid: now.pid, port: desired.port, gatewayPort, activeTools: desired.activeTools });
+      record(now, desired.activeTools);
       return { ok: true, action: 'started' };
     }
   }

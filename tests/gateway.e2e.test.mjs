@@ -13,6 +13,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { assertValidAnthropicEvents, stopChild, reapDir, reapDirSync, onAbnormalExit } from './helpers.mjs';
 import { createFrameReader } from '../blindfold/wsframe.mjs';
+import { spawnGateway } from './gateway-process.mjs';
 
 const MASKED = '__LLM_SWITCHER_KEEP_KEY__';
 
@@ -331,7 +332,7 @@ before(async () => {
     }
   };
   fs.writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(cfg, null, 2));
-  proxy = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(proxyPort)], {
+  proxy = spawnGateway(['--port', String(proxyPort)], {
     env: {
       ...process.env,
       LLM_SWITCHER_CONFIG: path.join(tmpDir, 'config.json'),
@@ -709,7 +710,9 @@ test('max_tokens is clamped only from a fresh cache entry of the same profile', 
   const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
   const base = `http://127.0.0.1:${upstreamPort}/chat/v1`;
   cache[`cappedold@${base}`] = { at: Date.now() - 2 * 3_600_000, baseURL: base, models: { 'up-capped': { context: 200000, compact: 0, output: 4096 } } };
-  fs.writeFileSync(cacheFile, JSON.stringify(cache));
+  // The gateway reads this file for a request in the background: it must never see half of it.
+  fs.writeFileSync(`${cacheFile}.new`, JSON.stringify(cache));
+  fs.renameSync(`${cacheFile}.new`, cacheFile);
   assert.equal(await ask('cappedold'), 64000, 'an entry two hours old is not trusted');
   assert.equal(await ask('capped'), 8192);
 });

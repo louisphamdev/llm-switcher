@@ -307,7 +307,7 @@ export function checkVersionAndRefresh(tool, headers, stateDir, apiKey, sources 
   if (refreshingTools.has(tool)) return;
 
   refreshingTools.add(tool);
-  fetchToolModels(tool, { apiKey })
+  return fetchToolModels(tool, { apiKey })
     .then(res => {
       if (!res.ok || res.models.length === 0) {
         failedAttempts.set(tool, { version, at: Date.now() });
