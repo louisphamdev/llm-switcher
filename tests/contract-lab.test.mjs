@@ -81,7 +81,7 @@ test('contractLab is absent by default, and a saved block survives a rewrite', (
   assert.equal(contractLabSettings({ contractLab: { url: 'http://127.0.0.1:9/', apiKey: 'k', enabled: true } }).url, 'http://127.0.0.1:9');
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-switcher-lab-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
   const cfgPath = path.join(dir, 'config.json');
   const cfg = { port: 3456, profiles: {}, contractLab: { url: 'http://127.0.0.1:20142', apiKey: 'sk-lab', enabled: true } };
   fs.writeFileSync(cfgPath, JSON.stringify(cfg));
@@ -385,7 +385,7 @@ after(() => {
   }
   upstream?.close();
   intact?.close();
-  if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 test('a client that sends its own X-Intact-Trace never reaches the upstream with it', async () => {

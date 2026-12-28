@@ -38,7 +38,7 @@ async function fixture(t) {
   t.after(async () => {
     if (child.exitCode === null) { const done = new Promise(r => child.once('exit', r)); child.kill(); await done; }
     up.closeAllConnections?.(); await new Promise(r => up.close(r));
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
   await until(async () => (await fetch(`http://127.0.0.1:${port}/health`).catch(() => null))?.ok);
   const send = body => fetch(`http://127.0.0.1:${port}/v1/responses`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-profile': 'p1' }, body: JSON.stringify(body) });

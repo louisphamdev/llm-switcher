@@ -18,7 +18,7 @@ const freePort = () => new Promise(r => {
 
 async function mcpCall(t, env, calls) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmsw-mcp-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
   const cfgPath = path.join(dir, 'config.json');
   // CFG_JSON hands the server a config of its own - a colliding one, for example - and
   // START_GATEWAY runs a gateway against that very config and state dir, so the MCP child and

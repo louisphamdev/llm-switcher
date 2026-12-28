@@ -16,7 +16,7 @@ import { spawnGateway } from './gateway-process.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RELAY = path.join(ROOT, 'agy-relay.mjs');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'agyrelay-'));
-after(() => fs.rmSync(TMP, { recursive: true, force: true }));
+after(() => fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
 
 // The directory of a relay run: admin.token, and gateway.secret unless `secret` is false.
 const TOKEN = 'b'.repeat(64);

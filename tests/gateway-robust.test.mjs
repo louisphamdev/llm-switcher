@@ -7,7 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { runsRust, spawnGateway } from './gateway-process.mjs';
-import { stopChild } from './helpers.mjs';
+import { stopChild, pidsNaming, reapDir, reapDirSync, onAbnormalExit } from './helpers.mjs';
 
 const POSIX = process.platform !== 'win32';
 const made = [];
@@ -60,10 +60,14 @@ async function fixture(t, { files = {}, env = {} } = {}) {
   });
   child.stdout.on('data', d => { log += d; });
   child.stderr.on('data', d => { log += d; });
+  // The Node gateway starts its interceptor detached, so it lives on when the gateway stops.
+  const cancelExitReap = onAbnormalExit(() => reapDirSync(dir, [child.pid]));
   t.after(async () => {
     await stopChild(child);
     upstream.closeAllConnections?.();
     upstream.close();
+    await reapDir(dir);
+    cancelExitReap();
   });
   const at = (p) => `http://127.0.0.1:${port}${p}`;
   await until(async () => (await fetch(at('/health')).catch(() => null))?.ok);
@@ -108,6 +112,8 @@ test('a config of an older release that appears while the gateway runs does not 
   const slowNode = path.join(bin, 'node');
   fs.writeFileSync(slowNode, `#!/bin/sh\n[ "$2" = migrate ] && sleep 3\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
   const f = await fixture(t, { env: { LLM_SWITCHER_NODE: slowNode } });
+  // The admin worker can migrate the file first, and then the slow Node still sleeps when the gateway stops.
+  t.after(() => reapDir(bin));
   const { activeProfiles, ...older } = f.config;
   fs.writeFileSync(`${f.cfgPath}.new`, JSON.stringify({ ...older, activeProfile: 'p' }), { mode: 0o600 });
   fs.renameSync(`${f.cfgPath}.new`, f.cfgPath);
@@ -131,4 +137,8 @@ test('a log that nobody reads does not stop the gateway', { skip: !POSIX && 'pos
   f.child.stdout.destroy();
   f.child.stderr.destroy();
   for (let i = 0; i < 3; i++) assert.equal((await f.ask({})).status, 200);
+});
+
+test('no process of these tests is left', () => {
+  assert.deepEqual(made.flatMap(pidsNaming), []);
 });

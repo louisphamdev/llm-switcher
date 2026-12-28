@@ -250,7 +250,7 @@ after(() => {
   for (const r of stalled) r.socket?.destroy();
   proxy?.kill();
   upstream?.close();
-  if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 const url = (p) => `http://127.0.0.1:${proxyPort}${p}`;

@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STATE = pathToFileURL(path.join(ROOT, 'state.mjs')).href;
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'gwsecret-'));
-after(() => fs.rmSync(TMP, { recursive: true, force: true }));
+after(() => fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
 const TOKEN = 'c'.repeat(64);
 
 function dir(name) {

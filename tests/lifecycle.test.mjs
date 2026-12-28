@@ -149,7 +149,7 @@ test('the gateway proves its identity to a fresh challenge; a replayed /health i
       relay.close(); tamper.close();
     }
   } finally {
-    gw.kill(); replay.close(); fs.rmSync(ws.dir, { recursive: true, force: true });
+    gw.kill(); replay.close(); fs.rmSync(ws.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -168,7 +168,7 @@ test('switch on refuses a foreign gateway port and changes nothing', { skip: !PO
     assert.deepEqual(fs.readFileSync(ws.cfgPath), before);
     assert.deepEqual(snapshotLaunchFiles(ws.dir), launch, 'no launcher file changed');
   } finally {
-    replay.close(); restoreLaunchFiles(launch, ws.dir); fs.rmSync(ws.dir, { recursive: true, force: true });
+    replay.close(); restoreLaunchFiles(launch, ws.dir); fs.rmSync(ws.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -204,7 +204,7 @@ test('switch codex <blindfold profile> builds missing certificates and a missing
     assert.equal(fs.readFileSync(path.join(b.certDir, 'ca.pem'), 'utf8'), caBefore, 'a working CA is kept: Codex already trusts it');
   } finally {
     squatter.close();
-    for (const ws of cases) fs.rmSync(ws.dir, { recursive: true, force: true });
+    for (const ws of cases) fs.rmSync(ws.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -215,7 +215,7 @@ test('the gateway check builds a missing certificate set instead of refusing the
     assert.equal(await probe(ws, `s.checkBlindfoldTarget(s.loadConfig(), s.loadConfig().port)`), null);
     for (const f of ['ca.pem', 'ca.key', 'leaf.pem', 'leaf.key']) assert.ok(fs.existsSync(path.join(ws.certDir, f)), f);
   } finally {
-    fs.rmSync(ws.dir, { recursive: true, force: true });
+    fs.rmSync(ws.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -292,7 +292,7 @@ test('the gateway owns the interceptor: dashboard changes, a lost interceptor an
     try { const s = await bfState(); if (s.state === 'ours') process.kill(s.pid, 'SIGTERM'); } catch {}
     gw.kill();
     restoreLaunchFiles(launch, ws.dir);
-    fs.rmSync(ws.dir, { recursive: true, force: true });
+    fs.rmSync(ws.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -355,7 +355,7 @@ test('concurrent admin changes: a refused change never reaches disk, and no acce
     try { const st = await probe(ws, `s.probeBlindfold(${bfPort})`); if (st.state === 'ours') process.kill(st.pid, 'SIGTERM'); } catch {}
     gw.kill();
     restoreLaunchFiles(launch, ws.dir);
-    fs.rmSync(ws.dir, { recursive: true, force: true });
+    fs.rmSync(ws.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -389,7 +389,7 @@ test('reconcile reports an interceptor that does not stop instead of calling it 
     assert.ok(fs.existsSync(path.join(ws.dir, 'blindfold.json')), 'the record stays while the interceptor runs');
   } finally {
     fake.kill('SIGKILL');
-    fs.rmSync(ws.dir, { recursive: true, force: true });
+    fs.rmSync(ws.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -436,7 +436,7 @@ test('a dashboard change never overwrites a config.json that another process sav
   } finally {
     gw?.kill();
     fake.kill('SIGKILL');
-    fs.rmSync(ws.dir, { recursive: true, force: true });
+    fs.rmSync(ws.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -463,6 +463,6 @@ test('reconcile stops an interceptor that comes up too late instead of leaving i
       const st = await probe(ws, `s.probeBlindfold(${bfPort})`);
       if (st.state === 'ours') process.kill(st.pid, 'SIGKILL');
     } catch {}
-    fs.rmSync(ws.dir, { recursive: true, force: true });
+    fs.rmSync(ws.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

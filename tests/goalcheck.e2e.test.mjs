@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { pidsNaming, reapDir } from './helpers.mjs';
+import { pidsNaming, reapDir, reapDirSync, onAbnormalExit } from './helpers.mjs';
 import { spawnGateway } from './gateway-process.mjs';
 
 const listen = server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -174,6 +174,7 @@ async function fixture(t) {
   child.stdout.on('data', b => logs += b);
   child.stderr.on('data', b => logs += b);
 
+  const cancelExitReap = onAbnormalExit(() => reapDirSync(dir, [child.pid]));
   t.after(async () => {
     if (child.exitCode === null) {
       const done = new Promise(r => child.once('exit', r));
@@ -187,6 +188,7 @@ async function fixture(t) {
       new Promise(r => jevUp.close(r))
     ]);
     await reapDir(dir);
+    cancelExitReap();
   });
 
   await until(async () => (await fetch(`http://127.0.0.1:${port}/health`).catch(() => null))?.ok);

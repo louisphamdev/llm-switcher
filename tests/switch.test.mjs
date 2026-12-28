@@ -16,7 +16,7 @@ const POSIX = process.platform !== 'win32';
 // Blindfold mode needs a CA. Without its own directory the CLI reads the certificates of the checkout.
 const CERTS = fs.mkdtempSync(path.join(os.tmpdir(), 'llmsw-cli-certs-'));
 if (POSIX) execFileSync('bash', [path.join(ROOT, 'blindfold', 'make-certs.sh'), CERTS], { stdio: 'ignore' });
-after(() => fs.rmSync(CERTS, { recursive: true, force: true }));
+after(() => fs.rmSync(CERTS, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
 
 const freePort = () => new Promise(r => {
   const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => r(port)); });
@@ -40,7 +40,7 @@ async function workspace(t, port, profiles) {
   const ws = { dir, cfgPath, home, env: { ...process.env, HOME: home, USERPROFILE: home, LLM_SWITCHER_CONFIG: cfgPath, LLM_SWITCHER_STATE_DIR: dir, LLM_SWITCHER_BLINDFOLD_CERTS: CERTS, CLAUDE_CONFIG_DIR: path.join(dir, 'claude'), LLM_SWITCHER_PORT: '', PORT: '' } };
   t.after(async () => {
     await run(ws, ['off']).catch(() => {});
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
   return ws;
 }
@@ -294,7 +294,7 @@ async function waitForToken(dir) {
 test('calling /api/switch, /api/toggle, /api/save-profile, /api/delete-profile with collision present returns HTTP 409 with clashing keys and leaves config.json bytes identical before and after', async (t) => {
   const port = await freePort();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmsw-409-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
   const cfgPath = path.join(dir, 'config.json');
   // `p` would split into p-claude and p-codex on migration, and p-codex already exists: the two
   // pointers disagree about who owns that name.
