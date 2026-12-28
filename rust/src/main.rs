@@ -1,9 +1,4 @@
-//! LLM Switcher: the gateway and its TLS interceptor in one process.
-
-mod args;
-mod blindfold;
-mod config;
-mod wsframe;
+use llm_switcher::{args, blindfold};
 
 fn main() {
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
