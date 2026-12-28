@@ -22,7 +22,7 @@ import https from 'node:https';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { spawnGateway } from './gateway-process.mjs';
+import { runsRust, spawnGateway } from './gateway-process.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'llmsw-e2e-'));
@@ -309,9 +309,9 @@ test('A3: a Claude Code request through the interceptor reaches the gateway for 
   const gwPort = await freePort();
   const bfPort = await freePort();
   const cfgPath = path.join(TMP, 'config.json');
-  fs.writeFileSync(cfgPath, JSON.stringify({
+  const configFor = (blindfoldPort) => JSON.stringify({
     port: gwPort,
-    blindfold: { port: bfPort },
+    blindfold: { port: blindfoldPort },
     activeProfiles: { claude: 'c', codex: null },
     profiles: {
       c: {
@@ -325,13 +325,21 @@ test('A3: a Claude Code request through the interceptor reaches the gateway for 
         model1M: { opus: false, sonnet: false, haiku: false, fable: false }
       }
     }
-  }, null, 2), { mode: 0o600 });
+  }, null, 2);
+  fs.writeFileSync(cfgPath, configFor(bfPort), { mode: 0o600 });
 
   // The interceptor first: the gateway reconciles the interceptor it finds, and one that is
   // already ours must not be replaced by a second process on the same port.
   const it = await startInterceptor({ port: bfPort, gatewayPort: gwPort, config: cfgPath, upstreamPort: provider.port });
   t.after(() => it.stop());
-  await startGateway(t, gwPort, cfgPath);
+  // The Rust gateway does replace it, with the one in its own process, and that one cannot be
+  // pointed at the fake provider. So its config names another port.
+  let gatewayConfig = cfgPath;
+  if (runsRust) {
+    gatewayConfig = path.join(TMP, 'config-gateway.json');
+    fs.writeFileSync(gatewayConfig, configFor(await freePort()), { mode: 0o600 });
+  }
+  await startGateway(t, gwPort, gatewayConfig);
 
   const payload = JSON.stringify({
     model: 'claude-sonnet-4-6',
