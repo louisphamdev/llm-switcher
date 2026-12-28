@@ -1906,8 +1906,12 @@ export function openLog(file) {
 // The single place that starts an interceptor.
 function spawnBlindfold(desired, gatewayPort) {
   const log = openLog(paths.blindfoldLog);
+  // The Rust build of the interceptor, when the service names one. A path that is gone falls back to
+  // the Node build: with no interceptor behind HTTPS_PROXY, the CLIs reach no host at all.
+  const named = process.env.LLM_SWITCHER_BLINDFOLD_BIN;
+  const binary = named && fs.existsSync(named) ? named : null;
   const args = [
-    blindfoldScript,
+    binary ? 'blindfold' : blindfoldScript,
     '--port', String(desired.port),
     '--gateway-port', String(gatewayPort),
     // R3: the interceptor re-reads the config itself for the host table and the active tool set,
@@ -1920,7 +1924,7 @@ function spawnBlindfold(desired, gatewayPort) {
   // set reaches a running interceptor through POST /_control/active-tools (Finding 2) instead of
   // through a kill and a restart.
   if (desired.activeTools) args.push('--active-tools', String(desired.activeTools));
-  const child = spawn(process.execPath, args, { detached: true, stdio: ['ignore', log, log], windowsHide: true });
+  const child = spawn(binary || process.execPath, args, { detached: true, stdio: ['ignore', log, log], windowsHide: true });
   child.unref();
   fs.closeSync(log);
   return child.pid;

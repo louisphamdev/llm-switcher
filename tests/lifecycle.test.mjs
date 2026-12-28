@@ -443,7 +443,11 @@ test('reconcile stops an interceptor that comes up too late instead of leaving i
   const bfPort = await freePort();
   writeConfig(ws, gwPort, bfPort, 'bf');
   const slow = `--import=data:text/javascript,${encodeURIComponent("if ((process.argv[1] || '').endsWith('blindfold.mjs')) { const end = Date.now() + 7000; while (Date.now() < end) {} }")}`;
-  const gw = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(gwPort)], { env: { ...envFor(ws), NODE_OPTIONS: slow }, stdio: 'ignore' });
+  // The binary build reads no NODE_OPTIONS, so a script delays it. Its exec keeps the pid that the gateway stops.
+  const binary = process.env.LLM_SWITCHER_BLINDFOLD_BIN;
+  const slowBinary = path.join(ws.dir, 'slow-interceptor');
+  if (binary) fs.writeFileSync(slowBinary, `#!/bin/sh\nsleep 7\nexec '${binary}' "$@"\n`, { mode: 0o755 });
+  const gw = spawn(process.execPath, [path.join(ROOT, 'proxy.mjs'), '--port', String(gwPort)], { env: { ...envFor(ws), NODE_OPTIONS: slow, LLM_SWITCHER_BLINDFOLD_BIN: binary ? slowBinary : '' }, stdio: 'ignore' });
   try {
     await new Promise(r => setTimeout(r, 13000));
     const state = await probe(ws, `s.probeBlindfold(${bfPort})`);
