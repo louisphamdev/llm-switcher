@@ -319,7 +319,9 @@ export class Page {
   async key(name) {
     const k = KEYS[name];
     if (!k) throw new Error(`key: unknown key ${name}`);
-    const base = { key: name, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk };
+    // No nativeVirtualKeyCode: on macOS, Chrome then gives an Escape that the page does not take to the
+    // window. The page becomes hidden, gets no more frames, and each click takes 5 s.
+    const base = { key: name, code: k.code, windowsVirtualKeyCode: k.vk };
     await this.send('Input.dispatchKeyEvent', { type: k.text ? 'keyDown' : 'rawKeyDown', ...base, ...(k.text ? { text: k.text } : {}) });
     await this.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
   }
