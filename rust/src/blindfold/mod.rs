@@ -30,6 +30,8 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::rustls::{ServerConfig, crypto};
@@ -50,8 +52,47 @@ type Answer = Response<AnyBody>;
 trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
+/// What to run, and for which gateway.
+#[derive(Default)]
+pub struct Options {
+    pub port: u16,
+    pub gateway_host: String,
+    pub gateway_port: u16,
+    pub config: PathBuf,
+    pub certs: PathBuf,
+    pub token_file: PathBuf,
+    /// The tools whose API paths go to the gateway, with commas between them.
+    pub active_tools: String,
+    /// The gateway runs it, so nobody may stop it with a signal.
+    pub embedded: bool,
+    pub verbose: bool,
+    capture: Option<Arc<Capture>>,
+    resolve: Vec<(String, SocketAddr)>,
+}
+
+/// An interceptor that listens. To drop it ends its connections too, as the end of a process would.
+pub struct Running {
+    accept: JoinHandle<()>,
+    _alive: watch::Sender<()>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+impl Running {
+    /// Frees the port. The open connections go on for as long as this value lives.
+    pub async fn stop_listening(&mut self) {
+        self.accept.abort();
+        let _ = (&mut self.accept).await;
+    }
+}
+
 struct Interceptor {
     port: u16,
+    embedded: bool,
     gateway: String,
     gateway_port: u16,
     config: PathBuf,
@@ -64,6 +105,8 @@ struct Interceptor {
     refused: Mutex<HashSet<String>>,
     acceptor: TlsAcceptor,
     connector: TlsConnector,
+    /// Closed when the interceptor stops.
+    alive: watch::Receiver<()>,
 }
 
 pub fn run(args: &Args) -> i32 {
@@ -86,26 +129,51 @@ pub fn run(args: &Args) -> i32 {
 }
 
 async fn serve(args: &Args) -> Result<(), String> {
-    let certs = PathBuf::from(args.get("certs").unwrap_or("blindfold/certs"));
-    let (acceptor, connector) = tls(&certs)?;
-    let mut active: Vec<String> =
-        args.get("active-tools").unwrap_or("").split(',').map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
-    active.sort();
-    let host = args.get("gateway-host").unwrap_or("127.0.0.1");
-    let gateway_port = args.port("gateway-port", "LLM_SWITCHER_PORT", 3456);
-    let this = Arc::new(Interceptor {
+    let options = Options {
         port: args.port("port", "LLM_SWITCHER_BLINDFOLD_PORT", 3457),
-        gateway: format!("{host}:{gateway_port}"),
-        gateway_port,
+        gateway_host: args.get("gateway-host").unwrap_or("127.0.0.1").into(),
+        gateway_port: args.port("gateway-port", "LLM_SWITCHER_PORT", 3456),
         config: args.get("config").unwrap_or("config.json").into(),
+        certs: args.get("certs").unwrap_or("blindfold/certs").into(),
         token_file: args.get("token-file").unwrap_or("admin.token").into(),
+        active_tools: args.get("active-tools").unwrap_or("").into(),
+        embedded: false,
         verbose: args.has("verbose"),
         capture: args.get("capture").map(Capture::new),
         resolve: args.get("resolve").map(parse_resolve).transpose()?.into_iter().collect(),
+    };
+    let capture = options.capture.clone();
+    let mut running = start(options).await?;
+    match capture {
+        None => drop((&mut running.accept).await),
+        Some(capture) => {
+            crate::stop_signal().await;
+            capture.flush_open();
+        }
+    }
+    Ok(())
+}
+
+pub async fn start(options: Options) -> Result<Running, String> {
+    let (acceptor, connector) = tls(&options.certs)?;
+    let mut active: Vec<String> = options.active_tools.split(',').map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
+    active.sort();
+    let (sender, alive) = watch::channel(());
+    let this = Arc::new(Interceptor {
+        port: options.port,
+        embedded: options.embedded,
+        gateway: format!("{}:{}", options.gateway_host, options.gateway_port),
+        gateway_port: options.gateway_port,
+        config: options.config,
+        token_file: options.token_file,
+        verbose: options.verbose,
+        capture: options.capture,
+        resolve: options.resolve,
         active_tools: RwLock::new(active),
         refused: Mutex::default(),
         acceptor,
         connector,
+        alive,
     });
     let listener = TcpListener::bind(("127.0.0.1", this.port)).await.map_err(|e| format!("cannot listen on {}: {e}", this.port))?;
     println!("[blindfold] proxy on http://127.0.0.1:{}", this.port);
@@ -114,12 +182,12 @@ async fn serve(args: &Args) -> Result<(), String> {
     println!("[blindfold] api paths -> http://{} for {}", this.gateway, if tools.is_empty() { "no tool" } else { &tools });
     println!("[blindfold] every other path is re-originated to its own host; local destinations are refused");
 
-    let accept = async {
+    let accept = tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let _ = stream.set_nodelay(true);
-                    tokio::spawn(this.clone().serve_proxy(stream));
+                    this.spawn(this.clone().serve_proxy(stream));
                 }
                 // Out of file descriptors, for one: wait for some to close.
                 Err(err) => {
@@ -128,24 +196,8 @@ async fn serve(args: &Args) -> Result<(), String> {
                 }
             }
         }
-    };
-    match &this.capture {
-        None => accept.await,
-        Some(capture) => {
-            tokio::select! { () = accept => {}, () = stop_signal() => {} }
-            capture.flush_open();
-        }
-    }
-    Ok(())
-}
-
-async fn stop_signal() {
-    #[cfg(unix)]
-    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
-        return;
-    }
-    let _ = tokio::signal::ctrl_c().await;
+    });
+    Ok(Running { accept, _alive: sender })
 }
 
 fn parse_resolve(value: &str) -> Result<(String, SocketAddr), String> {
@@ -226,6 +278,17 @@ impl Interceptor {
         self.active_tools.read().unwrap().clone()
     }
 
+    /// Runs a connection until it ends, or until the interceptor stops.
+    fn spawn(&self, connection: impl Future<Output = ()> + Send + 'static) {
+        let mut alive = self.alive.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = alive.changed() => {}
+                () = connection => {}
+            }
+        });
+    }
+
     fn log(&self, line: impl FnOnce() -> String) {
         if self.verbose {
             println!("[blindfold] {}", line());
@@ -276,7 +339,7 @@ impl Interceptor {
         }
         json!({
             "proxy": "llm-switcher-blindfold", "proof": proof, "role": "blindfold", "port": self.port, "pid": pid,
-            "gatewayPort": self.gateway_port, "activeTools": tools
+            "gatewayPort": self.gateway_port, "activeTools": tools, "embedded": self.embedded
         })
     }
 
@@ -308,9 +371,10 @@ impl Interceptor {
         if routes::is_intercepted(host) {
             self.log(|| format!("intercept CONNECT {target}"));
             let host = routes::normalize_host(host);
-            tokio::spawn(async move {
+            let this = self.clone();
+            self.spawn(async move {
                 if let Ok(upgraded) = hyper::upgrade::on(request).await {
-                    self.serve_intercepted(TokioIo::new(upgraded), host).await;
+                    this.serve_intercepted(TokioIo::new(upgraded), host).await;
                 }
             });
             return Response::new(full(""));
@@ -324,7 +388,7 @@ impl Interceptor {
         };
         self.log(|| format!("tunnel CONNECT {target} -> {}", addresses[0]));
         let Ok(upstream) = connect_any(&addresses, IDLE).await else { return closing(502) };
-        tokio::spawn(async move {
+        self.spawn(async move {
             if let Ok(upgraded) = hyper::upgrade::on(request).await {
                 relay::run(TokioIo::new(upgraded), upstream, Some(IDLE), None).await;
             }
@@ -446,7 +510,7 @@ impl Interceptor {
             let server_side = hyper::upgrade::on(&mut response);
             let inflate = response.headers().get("sec-websocket-extensions").and_then(|v| v.to_str().ok()).is_some_and(negotiates_deflate);
             let capture = self.capture.clone().map(|c| WsCapture::new(c, &method, target, shown.unwrap_or_default(), inflate));
-            tokio::spawn(async move {
+            self.spawn(async move {
                 if let (Ok(client), Ok(server)) = tokio::join!(client_side, server_side) {
                     relay::run(TokioIo::new(client), TokioIo::new(server), None, capture).await;
                 }

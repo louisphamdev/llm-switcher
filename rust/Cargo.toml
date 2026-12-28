@@ -22,7 +22,7 @@ rustls-pki-types = "1"
 serde = "1.0.228"
 base64 = "0.23.1"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-tokio = { version = "1.55.1", default-features = false, features = ["rt", "net", "io-util", "time", "signal", "macros", "sync"] }
+tokio = { version = "1.55.1", default-features = false, features = ["rt", "net", "io-util", "time", "signal", "macros", "sync", "process"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tower-service = "0.3"
 url = "2.5.9"

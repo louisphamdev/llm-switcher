@@ -9,10 +9,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_ENCODING, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
-use hyper::{Method, Request, Uri};
+use hyper::{Method, Request, Response, Uri};
 use hyper_util::client::legacy;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -24,6 +25,12 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::js;
+
+pub type Body = BoxBody<Bytes, Error>;
+
+pub fn full(bytes: impl Into<Bytes>) -> Body {
+    Full::new(bytes.into()).map_err(|never| match never {}).boxed()
+}
 
 /// The time an address may take when another one is left to try.
 const ATTEMPT: Duration = Duration::from_secs(5);
@@ -143,7 +150,7 @@ impl hyper::rt::Write for Upstream {
 }
 
 /// The innermost reason of an error: the outer ones only say "client error".
-fn reason(err: &dyn std::error::Error) -> String {
+pub fn reason(err: &dyn std::error::Error) -> String {
     let mut err = err;
     while let Some(source) = err.source() {
         err = source;
@@ -152,7 +159,7 @@ fn reason(err: &dyn std::error::Error) -> String {
 }
 
 pub struct Client {
-    http: legacy::Client<Connector, Full<Bytes>>,
+    http: legacy::Client<Connector, Body>,
     idle: Duration,
 }
 
@@ -175,7 +182,7 @@ impl Client {
         }
         let mut target = url::Url::parse(url).map_err(|e| format!("Failed to parse URL from {url}: {e}"))?;
         for _ in 0..5 {
-            let mut request = Request::builder().method(method.clone()).uri(target.as_str()).body(Full::new(body.clone())).map_err(|e| e.to_string())?;
+            let mut request = Request::builder().method(method.clone()).uri(target.as_str()).body(full(body.clone())).map_err(|e| e.to_string())?;
             *request.headers_mut() = headers.clone();
             let sent = tokio::time::timeout(HEADERS_TIMEOUT, self.http.request(request)).await;
             let response = sent.map_err(|_| "the upstream sent no headers for 300s".to_owned())?.map_err(|e| reason(&e))?;
@@ -194,6 +201,11 @@ impl Client {
             return Ok(Answer { status: parts.status.as_u16(), headers: parts.headers, body, inflate: Inflate::new(&encoding), idle: self.idle });
         }
         Err("too many redirects".into())
+    }
+
+    /// Sends a request as it is, and gives the answer as it comes: nothing is added, followed or decoded.
+    pub async fn pass(&self, request: Request<Body>) -> Result<Response<Incoming>, String> {
+        self.http.request(request).await.map_err(|e| reason(&e))
     }
 
     pub async fn post_json(&self, url: &str, headers: HeaderMap, body: &Value) -> Result<Answer, String> {

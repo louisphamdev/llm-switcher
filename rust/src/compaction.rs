@@ -49,7 +49,7 @@ pub fn expand(payload: &mut Value) -> Result<bool, String> {
 pub struct Summary {
     format: OutFormat,
     normalizer: Normalizer,
-    answer: Collector,
+    pub answer: Collector,
     stopped: bool,
 }
 
