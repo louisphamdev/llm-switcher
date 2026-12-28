@@ -19,6 +19,11 @@ export function gatewayCommand(root, node = process.execPath) {
   return binary ? [binary, 'gateway', '--root', root] : [node, path.join(root, 'proxy.mjs')];
 }
 
+/** The Rust build starts Node for the admin API. A service can have a PATH without it. */
+export function gatewayEnv(node = process.execPath) {
+  return { LLM_SWITCHER_NODE: process.env.LLM_SWITCHER_NODE || node };
+}
+
 const xmlEscape = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const systemdQuote = (s) => `"${String(s).replace(/(["\\])/g, '\\$1')}"`;
 

@@ -1,5 +1,13 @@
 //! LLM Switcher: the gateway and its TLS interceptor in one process.
 
+/// `println!` ends the process when the log is on a full disk or its reader is gone. A lost line must not.
+macro_rules! say {
+    ($($line:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($line)*))); }};
+}
+macro_rules! warn {
+    ($($line:tt)*) => {{ let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{}\n", format_args!($($line)*))); }};
+}
+
 pub mod args;
 pub mod blindfold;
 pub mod compaction;

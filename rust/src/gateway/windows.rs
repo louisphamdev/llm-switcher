@@ -13,6 +13,7 @@ use hyper::Method;
 use hyper::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Map, Value, json};
 
+use super::request::value;
 use crate::js;
 use crate::net::Client;
 
@@ -139,6 +140,9 @@ impl Windows {
         }
         for (id, windows) in listed {
             let merged = models.entry(id).or_insert_with(|| json!({}));
+            if !merged.is_object() {
+                *merged = json!({});
+            }
             for (k, v) in windows.as_object().into_iter().flatten() {
                 if size(v) > 0.0 || size(&merged[k.as_str()]) == 0.0 {
                     merged[k.as_str()] = v.clone();
@@ -151,32 +155,47 @@ impl Windows {
             cache = json!({});
         }
         cache[key] = json!({ "at": js::now_ms(), "baseURL": base, "models": models });
-        let temporary = self.file.with_extension(format!("json.{}.tmp", std::process::id()));
-        if std::fs::write(&temporary, js::to_json(&cache)).and_then(|()| std::fs::rename(&temporary, &self.file)).is_err() {
+        let (temporary, text) = (self.file.with_extension(format!("json.{}.tmp", std::process::id())), js::to_json(&cache));
+        if std::fs::write(&temporary, &text).and_then(|()| replace_file(&temporary, &self.file, text.as_bytes())).is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
         models
     }
 
     /// Reads a list in the background: this request does not wait, the next one has the limits.
-    pub fn refresh(self: &Arc<Self>, client: &Arc<Client>, key: String, base: String, api_key: String) {
+    pub fn refresh(self: &Arc<Self>, client: &Arc<Client>, key: String, base: String, api_key: String, debug: bool) {
         if self.tried.lock().unwrap().get(&key).is_some_and(|t| t.elapsed() < RETRY) || !self.running.lock().unwrap().insert(key.clone()) {
             return;
         }
         self.tried.lock().unwrap().insert(key.clone(), Instant::now());
         let (this, client) = (self.clone(), client.clone());
         tokio::spawn(async move {
-            this.resolve(&client, &key, &base, &api_key).await;
+            if this.resolve(&client, &key, &base, &api_key).await.is_empty() && debug {
+                say!("[DEBUG] model list refresh for {key}: no limits read");
+            }
             this.running.lock().unwrap().remove(&key);
         });
     }
+}
+
+/// Puts the finished file `temporary`, which holds `data`, in the place of `file`. Windows refuses the
+/// rename while another process reads `file`; writing in place is allowed then. A crash in the middle of
+/// that leaves invalid JSON, so this is for caches, whose readers drop such a file.
+pub fn replace_file(temporary: &Path, file: &Path, data: &[u8]) -> std::io::Result<()> {
+    std::fs::rename(temporary, file).or_else(|error| {
+        if !cfg!(windows) {
+            return Err(error);
+        }
+        std::fs::write(file, data)?;
+        std::fs::remove_file(temporary)
+    })
 }
 
 async fn fetch(client: &Client, base: &str, api_key: &str) -> Map<String, Value> {
     let base = base.trim_end_matches('/');
     let mut headers = HeaderMap::new();
     headers.insert("accept", HeaderValue::from_static("application/json"));
-    if let (false, Ok(bearer), Ok(key)) = (api_key.is_empty(), HeaderValue::from_str(&format!("Bearer {api_key}")), HeaderValue::from_str(api_key)) {
+    if let (false, Ok(bearer), Ok(key)) = (api_key.is_empty(), value(&format!("Bearer {api_key}")), value(api_key)) {
         headers.insert(AUTHORIZATION, bearer);
         headers.insert("x-api-key", key);
     }

@@ -1515,7 +1515,10 @@ test('Direct passthrough logs a mid-stream failure as 502 and a client abort as 
   await reader.read();
   ac.abort();
   await new Promise(res => setTimeout(res, 800));
-  assert.equal((await logsNow()).find(l => l.profile === 'ant').status, 499);
+  const left = (await logsNow()).find(l => l.profile === 'ant');
+  assert.equal(left.status, 499);
+  assert.equal(left.tokens.prompt, 11, 'the provider bills what it read, so the log keeps it');
+  assert.match(left.responsePreview, /direct forward/);
 });
 
 test('Direct passthrough waits for a slow client instead of buffering the whole upstream stream', async () => {

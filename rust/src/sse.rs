@@ -13,11 +13,14 @@ pub fn idle_ms(setting: Option<&str>) -> u64 {
     match text.trim().parse::<f64>() {
         Ok(n) if n.is_finite() && n >= 1.0 => n.min(f64::from(i32::MAX)) as u64,
         _ => {
-            eprintln!("[llm-switcher] upstream idle limit {text:?} is not a positive number; using {DEFAULT_IDLE_MS} ms");
+            warn!("[llm-switcher] upstream idle limit {text:?} is not a positive number; using {DEFAULT_IDLE_MS} ms");
             DEFAULT_IDLE_MS
         }
     }
 }
+
+/// The most that one event may hold. Without it, a line that never ends takes all the memory.
+const MAX_EVENT: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Reader {
@@ -39,6 +42,9 @@ impl Reader {
             self.line(&line, out)?;
         }
         self.pending.extend_from_slice(rest);
+        if self.pending.len() + self.data.as_ref().map_or(0, String::len) > MAX_EVENT {
+            return Err(format!("an upstream event is larger than {} MB", MAX_EVENT >> 20));
+        }
         Ok(())
     }
 

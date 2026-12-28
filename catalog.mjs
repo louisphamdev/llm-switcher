@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { replaceFile } from './windows.mjs';
 
 export const OFFICIAL_MODEL_URLS = {
   claude: 'https://api.anthropic.com/v1/models',
@@ -139,8 +140,9 @@ export function saveCatalogCache(stateDir, catalog) {
   const p = catalogCachePath(stateDir);
   const tmp = `${p}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(catalog, null, 2), 'utf8');
-    fs.renameSync(tmp, p);
+    const text = JSON.stringify(catalog, null, 2);
+    fs.writeFileSync(tmp, text, 'utf8');
+    replaceFile(tmp, p, text);
     return true;
   } catch {
     try { fs.rmSync(tmp, { force: true }); } catch {}

@@ -54,30 +54,46 @@ pub fn full(bytes: impl Into<Bytes>) -> Body {
     Full::new(bytes.into()).map_err(|never| match never {}).boxed()
 }
 
-/// The time an address may take when another one is left to try.
-const ATTEMPT: Duration = Duration::from_secs(5);
+/// The head start of an address before the next one is tried too: a dead IPv6 route must not delay IPv4.
+const HEAD_START: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The time an upstream may take to send its first header.
 const HEADERS_TIMEOUT: Duration = Duration::from_secs(300);
 /// Short: many servers close an idle connection after 5 s, and a POST on a closed one fails.
 const POOL_IDLE: Duration = Duration::from_secs(4);
 
-pub async fn connect_any(addresses: &[SocketAddr], last_limit: Duration) -> std::io::Result<TcpStream> {
-    let mut last = Error::new(ErrorKind::NotFound, "no address");
-    for (i, address) in addresses.iter().enumerate() {
-        // Only the last address gets the whole time: a broken IPv6 route must not hide IPv4.
-        let limit = if i + 1 == addresses.len() { last_limit } else { ATTEMPT };
-        last = match tokio::time::timeout(limit, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(stream);
-            }
-            Ok(Err(err)) if err.kind() == ErrorKind::ConnectionRefused => Error::new(err.kind(), format!("connect ECONNREFUSED {address}")),
-            Ok(Err(err)) => Error::new(err.kind(), format!("connect {address}: {err}")),
-            Err(_) => Error::new(ErrorKind::TimedOut, format!("connect ETIMEDOUT {address}")),
-        };
+async fn connect(address: SocketAddr, limit: Duration) -> std::io::Result<TcpStream> {
+    match tokio::time::timeout(limit, TcpStream::connect(address)).await {
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        }
+        Ok(Err(err)) if err.kind() == ErrorKind::ConnectionRefused => Err(Error::new(err.kind(), format!("connect ECONNREFUSED {address}"))),
+        Ok(Err(err)) => Err(Error::new(err.kind(), format!("connect {address}: {err}"))),
+        Err(_) => Err(Error::new(ErrorKind::TimedOut, format!("connect ETIMEDOUT {address}"))),
     }
-    Err(last)
+}
+
+/// The first address that answers. Each one gets the whole `limit`.
+pub async fn connect_any(addresses: &[SocketAddr], limit: Duration) -> std::io::Result<TcpStream> {
+    let mut left = addresses.iter().copied();
+    let mut attempts = tokio::task::JoinSet::new();
+    let mut last = Error::new(ErrorKind::NotFound, "no address");
+    loop {
+        let next = left.next();
+        if let Some(address) = next {
+            attempts.spawn(connect(address, limit));
+        }
+        tokio::select! {
+            ended = attempts.join_next() => match ended {
+                Some(Ok(Ok(stream))) => return Ok(stream),
+                Some(Ok(Err(error))) => last = error,
+                Some(Err(error)) => last = Error::other(error),
+                None => return Err(last),
+            },
+            () = tokio::time::sleep(HEAD_START), if left.len() > 0 => {}
+        }
+    }
 }
 
 /// The public roots, plus the file under which a company CA is already installed for Node.
@@ -88,7 +104,7 @@ pub fn client_tls() -> Result<TlsConnector, String> {
             Ok(certs) => {
                 roots.add_parsable_certificates(certs.flatten());
             }
-            Err(err) => eprintln!("[llm-switcher] ignoring NODE_EXTRA_CA_CERTS: {err}"),
+            Err(err) => warn!("[llm-switcher] ignoring NODE_EXTRA_CA_CERTS: {err}"),
         }
     }
     let mut config = ClientConfig::builder_with_provider(Arc::new(crypto::aws_lc_rs::default_provider()))
@@ -182,6 +198,7 @@ pub fn reason(err: &dyn std::error::Error) -> String {
 
 pub struct Client {
     http: legacy::Client<Connector, Body>,
+    /// The setting for event streams.
     idle: Duration,
 }
 
@@ -220,7 +237,8 @@ impl Client {
                 continue;
             }
             let encoding = parts.headers.get(CONTENT_ENCODING).and_then(|e| e.to_str().ok()).unwrap_or("").trim().to_ascii_lowercase();
-            return Ok(Answer { status: parts.status.as_u16(), headers: parts.headers, body, inflate: Inflate::new(&encoding), idle: self.idle });
+            let idle = Duration::from_millis(crate::sse::DEFAULT_IDLE_MS);
+            return Ok(Answer { status: parts.status.as_u16(), headers: parts.headers, body, inflate: Inflate::new(&encoding), idle, event_idle: self.idle });
         }
         Err("too many redirects".into())
     }
@@ -276,9 +294,19 @@ pub struct Answer {
     body: Incoming,
     inflate: Inflate,
     idle: Duration,
+    event_idle: Duration,
 }
 
+/// The most that the gateway holds of an answer that it must read whole.
+const MAX_ANSWER: usize = 256 * 1024 * 1024;
+const MAX_ERROR_TEXT: usize = 1024 * 1024;
+
 impl Answer {
+    /// The body is a stream of events that this gateway reads: LLM_SWITCHER_UPSTREAM_IDLE_MS holds for it.
+    pub fn as_events(&mut self) {
+        self.idle = self.event_idle;
+    }
+
     pub fn ok(&self) -> bool {
         (200..300).contains(&self.status)
     }
@@ -305,6 +333,9 @@ impl Answer {
     pub async fn bytes(mut self) -> Result<Vec<u8>, String> {
         let mut all = Vec::new();
         while let Some(chunk) = self.chunk().await? {
+            if all.len() + chunk.len() > MAX_ANSWER {
+                return Err(format!("the answer is larger than {} MB", MAX_ANSWER >> 20));
+            }
             all.extend_from_slice(&chunk);
         }
         Ok(all)
@@ -313,7 +344,7 @@ impl Answer {
     /// What came of the body, as text. For the message of an error answer.
     pub async fn text(mut self) -> String {
         let mut all = Vec::new();
-        while let Ok(Some(chunk)) = self.chunk().await {
+        while let (true, Ok(Some(chunk))) = (all.len() < MAX_ERROR_TEXT, self.chunk().await) {
             all.extend_from_slice(&chunk);
         }
         String::from_utf8_lossy(&all).into_owned()

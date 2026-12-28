@@ -163,12 +163,26 @@ export function readWindowsCache(stateDir) {
   }
 }
 
+/**
+ * Puts the finished file `tmp`, which holds `data`, in the place of `file`. Windows refuses the rename
+ * while another process reads `file`; writing in place is allowed then. A crash in the middle of that
+ * leaves invalid JSON, so this is for caches, whose readers drop such a file.
+ */
+export function replaceFile(tmp, file, data) {
+  try { fs.renameSync(tmp, file); } catch (err) {
+    if (!['EPERM', 'EACCES', 'EBUSY'].includes(err.code)) throw err;
+    fs.writeFileSync(file, data, { mode: fs.statSync(tmp).mode });
+    fs.unlinkSync(tmp);
+  }
+}
+
 export function writeWindowsCache(stateDir, cache) {
   const p = windowsCachePath(stateDir);
   const tmp = `${p}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(cache), 'utf8');
-    fs.renameSync(tmp, p);
+    const text = JSON.stringify(cache);
+    fs.writeFileSync(tmp, text, 'utf8');
+    replaceFile(tmp, p, text);
     return true;
   } catch {
     try { fs.rmSync(tmp, { force: true }); } catch {}

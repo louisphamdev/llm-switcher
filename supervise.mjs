@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ROOT_DIR, openLog as openLogFile, paths } from './state.mjs';
-import { gatewayCommand } from './service.mjs';
+import { gatewayCommand, gatewayEnv } from './service.mjs';
 
 const MIN_DELAY_MS = 1000;
 const MAX_DELAY_MS = 10000;
@@ -77,6 +77,7 @@ export function superviseGateway({ command, args, openLog, delay = nextDelay }) 
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [program, ...args] = gatewayCommand(ROOT_DIR);
+  Object.assign(process.env, gatewayEnv());
   const sup = superviseGateway({
     command: program,
     args: [...args, ...process.argv.slice(2)],

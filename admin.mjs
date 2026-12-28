@@ -15,7 +15,7 @@ import {
 import { parseModelWindows } from './windows.mjs';
 import { syncLocalCatalog, refreshCatalog } from './catalog.mjs';
 import { checkForUpdate } from './version.mjs';
-import { applyUpdate } from './update.mjs';
+import { updateGateway } from './update.mjs';
 import { idleCompactPolicy, validateIdleCompactPatch, IDLE_COMPACT_KEY } from './idlecompact.mjs';
 import { GOAL_CHECK_KEY, goalCheckPolicy, validateGoalCheckPatch, redactGoalCheck } from './goalcheck.mjs';
 import { testJevConnection, resolveJevTarget } from './goalcheck-call.mjs';
@@ -26,7 +26,7 @@ let PORT = 0;
 let onUpdated = () => {};
 let updateInProgress = false;
 
-/** `port` is the port of the gateway. `updated` runs after an update put new code on the disk. */
+/** `port` is the port of the gateway. `updated` gets the result of an update that put new code on the disk. */
 export function serveAdmin({ port, updated = () => {} }) {
   PORT = port;
   onUpdated = updated;
@@ -79,16 +79,16 @@ export async function startup() {
   await refreshCatalog(STATE_DIR).catch(() => {});
 }
 
-/** --autoupdate is on the service command line: each logon starts the newest release. True when there
- * is new code on the disk. */
+/** --autoupdate is on the service command line: each logon starts the newest release. Gives the result
+ * of the update, or null when it failed. */
 export async function updateAtStart() {
   try {
-    const r = await applyUpdate({ logger: (msg) => console.log(`[llm-switcher:autoupdate] ${msg}`) });
+    const r = await updateGateway({ logger: (msg) => console.log(`[llm-switcher:autoupdate] ${msg}`) });
     console.log(`[llm-switcher:autoupdate] ${r.reason}`);
-    return Boolean(r.updated);
+    return r;
   } catch (err) {
     console.warn(`[llm-switcher:autoupdate] ${err.message} Starting the installed version.`);
-    return false;
+    return null;
   }
 }
 
@@ -430,18 +430,17 @@ export async function routeApi(req, res, method, pathname) {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
     let result = null;
     try {
-      result = await applyUpdate({ logger: (text) => sendSSE(res, 'log', { text }) });
+      result = await updateGateway({ logger: (text) => sendSSE(res, 'log', { text }) });
       sendSSE(res, 'result', result);
     } catch (err) {
       sendSSE(res, 'error', { message: err.message });
     }
     res.end();
     if (result?.updated) {
-      console.log(`[llm-switcher:update] v${result.from} -> v${result.to}. Handing over to the new code.`);
+      console.log(`[llm-switcher:update] v${result.from} -> v${result.to}.${result.restarts ? ' Handing over to the new code.' : ''}`);
       onUpdated(result);
-    } else {
-      updateInProgress = false;
     }
+    if (!result?.restarts) updateInProgress = false;
     return;
   }
 

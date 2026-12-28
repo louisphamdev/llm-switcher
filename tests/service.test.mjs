@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
-  systemdUnit, launchdPlist, scheduledTaskXml, portFromServiceText, autoupdateFromServiceText, decodeConsoleText, serviceEnv, writeServiceFile,
+  gatewayEnv, systemdUnit, launchdPlist, scheduledTaskXml, portFromServiceText, autoupdateFromServiceText, decodeConsoleText, serviceEnv, writeServiceFile,
   serviceRunsAtNormalPriority, serviceRestartsGateway, stableNodeBin
 } from '../service.mjs';
 
@@ -19,6 +19,12 @@ test('serviceEnv passes only the variables that change where the gateway reads a
   assert.deepEqual(env, [['CLAUDE_CONFIG_DIR', '/c'], ['LLM_SWITCHER_CONFIG', '/cfg.json']]);
   // The data folder override must reach the service too, or it reads another config.json.
   assert.deepEqual(serviceEnv({ LLM_SWITCHER_HOME: '/data' }), [['LLM_SWITCHER_HOME', '/data']]);
+});
+
+// The PATH of a service has no nvm or Homebrew folder, and the Rust gateway starts Node for the admin API.
+test('the service of the Rust gateway names its Node', () => {
+  const unit = systemdUnit({ command: ['/x/bin/llm-switcher', 'gateway'], port: 1, env: Object.entries(gatewayEnv('/nvm/node')) });
+  assert.match(unit, /^Environment="LLM_SWITCHER_NODE=\/nvm\/node"$/m);
 });
 
 test('systemd unit quotes the command and carries the environment', () => {

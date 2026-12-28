@@ -5632,6 +5632,10 @@ npm uninstall -g llm-switcher  # Gỡ bỏ package npm (nếu cài qua npm)</pre
           reset();
           return;
         }
+        if (result.restarts === false) {
+          location.reload();
+          return;
+        }
         say('Installed v' + result.to + '. Restarting the gateway...');
         let last = 'no check ran';
         for (let n = 0; n < 60; n++) {

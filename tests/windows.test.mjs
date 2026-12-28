@@ -7,7 +7,7 @@ import http from 'node:http';
 import {
   parseModelWindows, parseModelList, fetchProfileWindows,
   resolveProfileWindows, readWindowsCache, readLocalCodexWindows,
-  windowsCacheKey, cachedProfileWindows, createWindowsRefresher
+  windowsCacheKey, cachedProfileWindows, createWindowsRefresher, writeWindowsCache
 } from '../windows.mjs';
 
 // Every temp directory goes once more after the file, so a setup that fails early leaves none behind.
@@ -283,6 +283,17 @@ test('the background refresh reads a list once per profile, keeps each profile a
     sink.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Windows refuses to rename over a file that another process reads. The list was then lost for ten minutes.
+test('a model list is saved while another process reads the cache', () => {
+  const dir = tmpDir();
+  writeWindowsCache(dir, { a: { at: 1, models: {} } });
+  const { renameSync } = fs;
+  fs.renameSync = () => { throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' }); };
+  try { assert.equal(writeWindowsCache(dir, { b: { at: 2, models: {} } }), true); } finally { fs.renameSync = renameSync; }
+  assert.deepEqual(readWindowsCache(dir), { b: { at: 2, models: {} } });
+  assert.deepEqual(fs.readdirSync(dir), ['model-windows.json'], 'no temporary file stays');
 });
 
 // The gateway calls refresh() without awaiting it, so a rejection would be an unhandled rejection there.

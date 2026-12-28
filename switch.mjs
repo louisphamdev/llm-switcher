@@ -21,7 +21,7 @@ import {
   suggestedRcFiles, auditRunningProcesses
 } from './shim.mjs';
 import {
-  gatewayCommand, serviceEnv, systemdUnit, launchdPlist, scheduledTaskXml, decodeConsoleText, portFromServiceText, autoupdateFromServiceText, writeServiceFile,
+  gatewayCommand, gatewayEnv, serviceEnv, systemdUnit, launchdPlist, scheduledTaskXml, decodeConsoleText, portFromServiceText, autoupdateFromServiceText, writeServiceFile,
   serviceRunsAtNormalPriority, serviceRestartsGateway, stableNodeBin
 } from './service.mjs';
 
@@ -80,6 +80,7 @@ function startProxyBackground(port) {
   const log = openLog(proxyLogPath);
   const [program, ...args] = gatewayCommand(ROOT_DIR);
   const child = spawn(program, [...args, '--port', String(port)], {
+    env: { ...process.env, ...gatewayEnv() },
     detached: true,
     stdio: ['ignore', log, log],
     windowsHide: true
@@ -739,7 +740,7 @@ function serviceStop(kind) {
 async function installService(port, { autoupdate = true } = {}) {
   const nodeBin = stableNodeBin(process.execPath);
   const command = gatewayCommand(ROOT_DIR, nodeBin);
-  const env = serviceEnv();
+  let env = serviceEnv();
   if (process.platform === 'win32') {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-switcher-task-'));
     try {
@@ -761,6 +762,7 @@ async function installService(port, { autoupdate = true } = {}) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+  if (command[0] !== nodeBin) env = [...env, ...Object.entries(gatewayEnv(nodeBin))];
   if (process.platform === 'darwin') {
     try {
       reportBackup(writeServiceFile(LAUNCHD_PLIST, launchdPlist({ command, port, logPath: proxyLogPath, env, autoupdate })));
@@ -1290,6 +1292,10 @@ async function runUpdate() {
   }
   if (!result.updated) {
     console.log(show(result.reason));
+    return;
+  }
+  if (result.restarts === false) {
+    console.log(`[SUCCESS] Updated v${show(result.from)} -> v${show(result.to)}. ${show(result.reason)}`);
     return;
   }
   console.log(`Updated v${show(result.from)} -> v${show(result.to)}. Waiting for the new gateway...`);

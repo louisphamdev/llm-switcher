@@ -743,6 +743,15 @@ test('toGeminiSchema: bare string shorthands become Schema objects (Vertex 400 f
   );
 });
 
+// Each definition names itself ten times: written out in full, it has about ten million nodes.
+test('toGeminiSchema: definitions that name each other end at a limit', () => {
+  const wide = { $ref: '#/$defs/N', $defs: { N: { type: 'object', properties: Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`p${i}`, { $ref: '#/$defs/N' }])) } } };
+  const count = (v) => (v && typeof v === 'object' ? 1 + Object.values(v).reduce((n, x) => n + count(x), 0) : 0);
+  assert.ok(count(toGeminiSchema(wide)) < 100_000);
+  const chain = { $ref: '#/$defs/0', $defs: Object.fromEntries(Array.from({ length: 50_000 }, (_, i) => [i, { $ref: `#/$defs/${i + 1}` }])) };
+  assert.deepEqual(toGeminiSchema(chain), {});
+});
+
 test('toGeminiSchema: local $refs are inlined, $defs dropped', () => {
   const schema = {
     type: 'object',

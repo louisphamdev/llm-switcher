@@ -41,6 +41,9 @@ import { MAX_BODY_SIZE, answerFailure, sendJson, sendSSE, readBody, readJsonBody
 import { BLOCKED_PASSTHROUGH, resolveOutFormat, upstreamEndpoint, bifrostUAFor } from './upstream-request.mjs';
 import { serveAdmin, routeApi, startup, updateAtStart } from './admin.mjs';
 
+// A lost log line must not end the process: the log can be on a full disk, or its reader can be gone.
+for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {});
+
 const MAX_GOAL_CHECK_LOGS = 64;
 const goalCheckLogs = [];
 const randStr = (n = 6) => crypto.randomBytes(Math.ceil(n / 2)).toString('hex').slice(0, n);
@@ -814,7 +817,13 @@ async function executeGoalCheckGate({ req, res, clientFormat, payload, ir, profi
   const gateAC = new AbortController();
   const totalTimeout = Number.isFinite(policy.totalTimeoutMs) ? policy.totalTimeoutMs : 25000;
   const gateTimer = setTimeout(() => gateAC.abort(), totalTimeout);
-  req.on('aborted', () => gateAC.abort());
+  // Not req.destroyed: that is true as soon as the body is read, so a check past its time got no answer.
+  let clientGone = false;
+  res.on('close', () => {
+    if (res.writableEnded) return;
+    clientGone = true;
+    gateAC.abort();
+  });
 
   const target = resolveJevTarget(policy, (loadConfig() || {}).profiles || {});
   const evidence = buildBoundedEvidence(payload, policy.maxStateChars);
@@ -926,7 +935,7 @@ async function executeGoalCheckGate({ req, res, clientFormat, payload, ir, profi
 
   console.log(`[llm-switcher:goal-check] session=${sessionId.slice(0, 16)} native=${nativeVerdict?.ok} jev=${finalVerdict.ok} verdict=${finalVerdict.verdictType} (${latencyMs}ms)`);
 
-  if (gateAC.signal.aborted && req.destroyed) {
+  if (clientGone) {
     return log({ status: 499, error: 'client disconnected during goal check' });
   }
 
@@ -1600,6 +1609,9 @@ async function routeLogs(req, res, method, pathname) {
 }
 
 const server = http.createServer((req, res) => {
+  // After a handover this process answers what it had begun. A connection left open would bring it the
+  // client's next request too, and with it the old code.
+  res.on('close', () => { if (!server.listening) setImmediate(() => server.closeIdleConnections?.()); });
   route(req, res).catch(err => answerFailure(res, err));
 });
 
@@ -2099,7 +2111,7 @@ async function handOver() {
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { child.kill(sig); process.exit(0); });
 }
 
-const handedOver = process.argv.includes('--autoupdate') && await updateAtStart();
+const handedOver = process.argv.includes('--autoupdate') && (await updateAtStart())?.updated;
 if (handedOver) await handOver();
 else server.listen(PORT, '127.0.0.1', () => {
   console.log(`[llm-switcher] Server running on http://127.0.0.1:${PORT}`);

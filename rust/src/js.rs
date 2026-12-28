@@ -85,12 +85,16 @@ pub fn to_json(v: &Value) -> String {
     String::from_utf8(out).expect("serde_json writes UTF-8")
 }
 
-/// `JSON.parse`. A client can cut a string between the halves of an emoji; JSON.parse accepts the half
-/// that is left, and serde_json does not, so it becomes U+FFFD here.
+/// `JSON.parse` of the text. A client can cut a string inside a character: Node reads a broken byte as
+/// U+FFFD and accepts half of a surrogate pair. serde_json refuses both, so both become U+FFFD here.
 pub fn parse(data: &[u8]) -> Result<Value, String> {
     serde_json::from_slice(data).or_else(|err| {
-        let patched = replace_lone_surrogates(data).ok_or_else(|| err.to_string())?;
-        serde_json::from_slice(&patched).map_err(|e| e.to_string())
+        let text = String::from_utf8_lossy(data);
+        let patched = replace_lone_surrogates(text.as_bytes());
+        if patched.is_none() && matches!(text, std::borrow::Cow::Borrowed(_)) {
+            return Err(err.to_string());
+        }
+        serde_json::from_slice(patched.as_deref().unwrap_or(text.as_bytes())).map_err(|e| e.to_string())
     })
 }
 

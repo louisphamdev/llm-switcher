@@ -236,7 +236,7 @@ pub async fn ask_jev(client: &Client, policy: &Policy, profiles: &Value, payload
     }
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {key}")) else { return Jev::Failed("the API key holds an invalid character".into()) };
+    let Ok(bearer) = super::request::value(&format!("Bearer {key}")) else { return Jev::Failed("the API key holds an invalid character".into()) };
     headers.insert(AUTHORIZATION, bearer);
     let body = json!({ "model": policy.model, "state": state, "questions": questions(condition) });
     let call = async {

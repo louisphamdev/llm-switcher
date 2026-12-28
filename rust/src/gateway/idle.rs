@@ -353,7 +353,7 @@ fn is_expired(r: &Value, policy: &Policy) -> bool {
 }
 
 fn warn(code: &str) {
-    eprintln!("[llm-switcher] idle compact: {code}; forwarding is preserved");
+    warn!("[llm-switcher] idle compact: {code}; forwarding is preserved");
 }
 
 impl Cache {
@@ -442,9 +442,7 @@ impl Cache {
         let file = self.file(js::text(&record["key"]));
         let temporary = file.with_extension(format!("json.{}.tmp", js::uuid()));
         let written = options.open(&temporary).and_then(|mut f| f.write_all(bytes.as_bytes()));
-        // Windows refuses a rename over a file that is open. Writing in place is allowed then; a crash in
-        // the middle leaves an invalid record, which load() drops.
-        let placed = written.and_then(|()| std::fs::rename(&temporary, &file).or_else(|e| if cfg!(windows) { std::fs::write(&file, &bytes) } else { Err(e) }));
+        let placed = written.and_then(|()| super::windows::replace_file(&temporary, &file, bytes.as_bytes()));
         let _ = std::fs::remove_file(&temporary);
         placed.map_err(drop)
     }

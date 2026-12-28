@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::Gateway;
 use super::contract::{self, Half, Tap};
+use super::convert::UsageTap;
 use super::reply::{Pipe, cut};
 use crate::formats::render::Frame;
 use crate::formats::upstream::Collector;
@@ -21,7 +22,10 @@ pub struct Turn {
     pub entry: Value,
     /// What the upstream sent so far.
     pub answer: Collector,
-    started: Instant,
+    /// The token counts and the log preview of an answer that goes to the client as it comes.
+    pub passed: Option<(UsageTap, String)>,
+    /// When the request came.
+    pub started: Instant,
     half: Option<(Half, Tap)>,
     pub streaming: bool,
     ended: bool,
@@ -33,7 +37,7 @@ pub fn usage(prompt: f64, completion: f64) -> Value {
 
 impl Turn {
     pub fn new(gateway: &Arc<Gateway>, entry: Value) -> Self {
-        Self { gateway: gateway.clone(), entry, answer: Collector::default(), started: Instant::now(), half: None, streaming: false, ended: false }
+        Self { gateway: gateway.clone(), entry, answer: Collector::default(), passed: None, started: Instant::now(), half: None, streaming: false, ended: false }
     }
 
     /// Copies this exchange for the contract lab.
@@ -58,6 +62,14 @@ impl Turn {
             entry[key.as_str()] = value.clone();
         }
         self.gateway.log_request(entry);
+    }
+
+    /// The log fields of what went to the client so far.
+    pub fn seen(&mut self) -> Value {
+        match &mut self.passed {
+            Some((tokens, preview)) => json!({ "tokens": tokens.end(), "responsePreview": preview }),
+            None => json!({ "tokens": usage(self.answer.prompt, self.answer.completion()), "responsePreview": js::head16(&self.answer.text, 300) }),
+        }
     }
 
     pub fn fail(&mut self, status: u16, error: &str) {
@@ -85,9 +97,15 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        let error = if self.streaming { "client disconnected mid-stream" } else { "client disconnected" };
-        let preview = js::head16(&self.answer.text, 300).to_owned();
-        self.end(json!({ "status": 499, "error": error, "responsePreview": preview }));
+        if self.ended {
+            return;
+        }
+        let profile = js::text(&self.entry["profile"]).to_owned();
+        self.gateway.debug(|| format!("[{profile}] Client connection closed before the answer ended; the upstream request ends too"));
+        let mut entry = self.seen();
+        entry["status"] = 499.into();
+        entry["error"] = if self.streaming { "client disconnected mid-stream" } else { "client disconnected" }.into();
+        self.end(entry);
     }
 }
 

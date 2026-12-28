@@ -28,8 +28,9 @@ pub fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
 }
 
-fn value(text: &str) -> Result<HeaderValue, String> {
-    HeaderValue::from_str(text).map_err(|_| "the API key or a URL of the profile holds a character that a header cannot carry".into())
+/// A header value, without the space around it: a key from a file often ends with a line break.
+pub fn value(text: &str) -> Result<HeaderValue, String> {
+    HeaderValue::from_str(text.trim_matches([' ', '\t', '\r', '\n'])).map_err(|_| "the API key or a URL of the profile holds a character that a header cannot carry".into())
 }
 
 // ---------- the profile ----------
@@ -311,13 +312,21 @@ impl Bifrost {
             Err(failure) => {
                 // One line for each streak of failures.
                 if !known.is_some_and(|(_, failed, _)| failed) {
-                    eprintln!("[llm-switcher] Bifrost lookup of \"{model}\" at {base} failed ({failure}); the convert route serves it, retry in {} ms", self.retry.as_millis());
+                    warn!("[llm-switcher] Bifrost lookup of \"{model}\" at {base} failed ({failure}); the convert route serves it, retry in {} ms", self.retry.as_millis());
                 }
                 (String::new(), true)
             }
         };
         let until = Instant::now() + if failed { self.retry } else { Duration::from_secs(600) };
-        self.known.lock().unwrap().insert(key, (agent.clone(), failed, until));
+        let mut known = self.known.lock().unwrap();
+        // The client chooses the model names, so the list must not grow with them.
+        if known.len() >= 256 {
+            let now = Instant::now();
+            known.retain(|_, (_, _, until)| *until > now);
+        }
+        if known.len() < 256 {
+            known.insert(key, (agent.clone(), failed, until));
+        }
         agent
     }
 

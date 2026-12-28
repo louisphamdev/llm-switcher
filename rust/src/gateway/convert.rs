@@ -119,9 +119,22 @@ impl Gateway {
         let key = super::windows::cache_key(&chosen.key, base);
         let models = self.windows.cached(&key);
         if models.is_empty() {
-            self.windows.refresh(&self.client, key, base.to_owned(), js::text(&profile["apiKey"]).to_owned());
+            self.windows.refresh(&self.client, key, base.to_owned(), js::text(&profile["apiKey"]).to_owned(), self.debugs());
         }
         models.get(model).map(|m| js::number(&m["output"])).filter(|n| *n > 0.0)
+    }
+
+    /// The names of the tools tell whether a call to an "undeclared tool" is a mistake of the model.
+    pub fn debug_request(&self, tag: &str, format: ClientFormat, out: OutFormat, prepared: &Prepared) {
+        self.debug(|| {
+            let Prepared { url, body, .. } = prepared;
+            let name = |t: &Value| [&t["function"]["name"], &t["name"], &t["type"]].into_iter().find(|n| !n.is_null()).cloned().unwrap_or_default();
+            let tools: Value = body["tools"].as_array().into_iter().flatten().map(name).collect();
+            format!(
+                "[{tag}] {} -> {} {url} :: {}\n[DEBUG] [{tag}] tools declared upstream: {tools} tool_choice: {}",
+                format_name(format), out_name(out), js::head16(&js::to_json(body), 500), body["tool_choice"]
+            )
+        });
     }
 
     /// `slot` picks the effort of the profile.
@@ -174,7 +187,7 @@ impl Gateway {
         match self.post(&url, headers.clone(), bytes).await {
             Err(Failed::Status { status: 400, text, .. }) if emit::refuses_images(&text) => {
                 let images = emit::omit_images(&mut body);
-                eprintln!("[{}] {model} refused {images} image(s); retrying this request as text", chosen.key);
+                warn!("[{}] {model} refused {images} image(s); retrying this request as text", chosen.key);
                 Ok((self.post(&url, headers, js::to_json(&body).into()).await?, tools))
             }
             answer => Ok((answer?, tools)),
@@ -250,6 +263,7 @@ async fn serve(gateway: &Arc<Gateway>, format: ClientFormat, call: Call, body: B
         ir.stream = if format == ClientFormat::CodeAssist { call.streams } else { ir.stream };
         Ok::<_, String>(ir)
     };
+    let started = std::time::Instant::now();
     let mut ir = read(&payload).map_err(|e| refuse(400, format!("Cannot parse {name} request: {e}")))?;
 
     let evaluator = goalcheck::evaluator(format, &payload);
@@ -265,7 +279,7 @@ async fn serve(gateway: &Arc<Gateway>, format: ClientFormat, call: Call, body: B
             Ok(shorter) => (payload, ir, original) = (compacted, shorter, None),
             Err(_) => {
                 gateway.idle.remove(&key);
-                eprintln!("[llm-switcher] idle compact: cache-reparse-failed; forwarding original request");
+                warn!("[llm-switcher] idle compact: cache-reparse-failed; forwarding original request");
             }
         }
     }
@@ -279,10 +293,11 @@ async fn serve(gateway: &Arc<Gateway>, format: ClientFormat, call: Call, body: B
     let out = out_format(&chosen.profile, &model);
     let route = if bifrost { "bifrost" } else { out_name(out) };
     let title = js::non_empty(&chosen.profile["name"]).unwrap_or_else(|| chosen.key.clone());
-    println!("[llm-switcher] {name} -> {route} \"{asked}\" -> \"{model}\" [{title}]");
+    say!("[llm-switcher] {name} -> {route} \"{asked}\" -> \"{model}\" [{title}]");
 
     let entry = json!({ "clientFormat": name, "outFormat": route, "profile": chosen.key, "model": model, "stream": ir.stream, "requestPreview": preview(&ir) });
     let mut turn = Turn::new(gateway, entry);
+    turn.started = started;
     let trace = gateway.trace(format, &call.headers, &model);
     if let Some(trace) = &trace {
         // Bifrost converts nothing.
@@ -325,7 +340,7 @@ type Target = ((String, HeaderMap), Option<Bytes>);
 /// something in them had to change.
 async fn forward_as_is(mut turn: Turn, mut payload: Value, ready: Result<Target, String>, forward: Forward<'_>) -> Reply {
     let failed = |mut turn: Turn, error: &str| {
-        eprintln!("[{}] {} error: {error}", js::text(&turn.entry["profile"]), forward.title);
+        warn!("[{}] {} error: {error}", js::text(&turn.entry["profile"]), forward.title);
         turn.fail(502, error);
         client_error(forward.format, 502, &format!("{} error: {error}", forward.title))
     };
@@ -338,6 +353,7 @@ async fn forward_as_is(mut turn: Turn, mut payload: Value, ready: Result<Target,
         original = None;
     }
     let mut preview = forward.preview.to_owned();
+    turn.gateway.debug(|| format!("{} to {url}", forward.title));
     if let Some(profile) = forward.heals {
         let healed = heal_anthropic(&mut payload);
         if healed.changed {
@@ -345,6 +361,7 @@ async fn forward_as_is(mut turn: Turn, mut payload: Value, ready: Result<Target,
         }
         if !healed.notes.is_empty() {
             preview = format!("(direct forward, healed: {})", healed.notes.join("; "));
+            turn.gateway.debug(|| format!("Healer (direct): {}", healed.notes.join("; ")));
         }
         if profile["thinkingMode"] == "off" && js::truthy(&payload["thinking"]) {
             payload.as_object_mut().map(|p| p.shift_remove("thinking"));
@@ -368,31 +385,37 @@ async fn forward_as_is(mut turn: Turn, mut payload: Value, ready: Result<Target,
         }
     }
     turn.streaming = true;
+    turn.passed = Some((UsageTap::default(), preview));
     let sink = Sink { pipe, websocket: false };
     let watcher = sink.clone();
     let relay = async move {
         let (status, ok) = (answer.status, answer.ok());
-        let (mut tokens, mut error) = (UsageTap::default(), Vec::new());
+        let mut error = Vec::new();
         loop {
             match answer.chunk().await {
                 Ok(Some(chunk)) => {
                     if !ok && error.len() < 1200 {
                         error.extend_from_slice(&chunk);
                     }
-                    tokens.push(&chunk);
+                    if let Some((tokens, _)) = &mut turn.passed {
+                        tokens.push(&chunk);
+                    }
                     turn.tap(&chunk);
                     sink.bytes(chunk).await;
                 }
                 Ok(None) => break,
                 // The status is sent already, so only the log can say that the stream broke.
                 Err(err) => {
-                    eprintln!("[DirectForward] Stream error: {err}");
+                    warn!("[DirectForward] Stream error: {err}");
                     sink.cut().await;
-                    return turn.end(json!({ "status": 502, "tokens": tokens.end(), "responsePreview": preview, "error": format!("stream interrupted: {err}") }));
+                    let mut entry = turn.seen();
+                    (entry["status"], entry["error"]) = (502.into(), format!("stream interrupted: {err}").into());
+                    return turn.end(entry);
                 }
             }
         }
-        let mut entry = json!({ "status": status, "tokens": tokens.end(), "responsePreview": preview });
+        let mut entry = turn.seen();
+        entry["status"] = status.into();
         if ok {
             return turn.succeed(entry);
         }
@@ -410,7 +433,7 @@ fn spawn_for(work: impl Future<Output = ()> + Send + 'static, client: Sink) {
 
 /// Reads the token counts out of bytes that pass: the usage events of a stream, or the usage of a body.
 #[derive(Default)]
-struct UsageTap {
+pub struct UsageTap {
     line: Vec<u8>,
     seen: usize,
     prompt: f64,
@@ -463,7 +486,7 @@ impl UsageTap {
         self.completion = n("candidatesTokenCount").map_or(self.completion, |c| c + or_zero("thoughtsTokenCount"));
     }
 
-    fn end(&mut self) -> Value {
+    pub fn end(&mut self) -> Value {
         if self.line.trim_ascii_start().starts_with(b"{") {
             let body = std::mem::take(&mut self.line);
             self.take(js::parse(&body));
@@ -503,17 +526,17 @@ async fn convert(mut turn: Turn, format: ClientFormat, call: &Call, chosen: &Cho
     set_trace(&mut prepared.headers, trace.as_ref());
     let (streams, compacts) = (ir.stream, ir.compaction);
     drop(ir);
-    gateway.debug(|| format!("[{}] {} -> {} {} :: {}", chosen.key, format_name(format), out_name(out), prepared.url, js::head16(&js::to_json(&prepared.body), 500)));
+    gateway.debug_request(&chosen.key, format, out, &prepared);
 
     let (mut answer, tools) = match gateway.ask(prepared, chosen, model).await {
         Ok(answer) => answer,
         Err(Failed::Network(error)) => {
-            eprintln!("[{}] Network error: {error}", chosen.key);
+            warn!("[{}] Network error: {error}", chosen.key);
             turn.fail(502, &error);
             return client_error(format, 502, &format!("Failed to connect to upstream: {error}"));
         }
         Err(Failed::Status { status, text, headers }) => {
-            eprintln!("[{}] Error HTTP {status}: {}", chosen.key, js::head16(&text, 500));
+            warn!("[{}] Error HTTP {status}: {}", chosen.key, js::head16(&text, 500));
             turn.fail(status, &text);
             return with_retry(client_error(format, status, &explain(status, &text, model, &chosen.key)), &headers);
         }
@@ -553,7 +576,9 @@ async fn convert(mut turn: Turn, format: ClientFormat, call: &Call, chosen: &Cho
         let body = js::to_json(&render::message(format, &shown, &turn.answer, &tools));
         let mut entry = turn.stream_entry(200);
         entry.as_object_mut().map(|e| e.shift_remove("stream"));
-        entry["responsePreview"] = js::head16(&crate::formats::upstream::split_think_tags(&turn.answer.text).1, 300).into();
+        let (thinking, text) = crate::formats::upstream::split_think_tags(&turn.answer.text);
+        entry["thinkingChars"] = (js::len16(&turn.answer.thinking) + js::len16(&thinking)).into();
+        entry["responsePreview"] = js::head16(&text, 300).into();
         turn.tap(body.as_bytes());
         turn.succeed(entry);
         return reply::answer(200, "application/json", body);
@@ -576,6 +601,7 @@ async fn convert(mut turn: Turn, format: ClientFormat, call: &Call, chosen: &Cho
 
 /// Feeds the upstream events to the client until the stream ends or fails. Gives the error.
 pub async fn pump(answer: &mut Answer, normalizer: &mut Normalizer, turn: &mut Turn, stream: &mut Stream, sink: &Sink, tag: &str) -> Option<String> {
+    answer.as_events();
     stream.start();
     sink.send(turn, &stream.frames()).await;
     let (mut reader, mut payloads, mut any) = (sse::Reader::default(), Vec::new(), false);
@@ -597,7 +623,7 @@ pub async fn pump(answer: &mut Answer, normalizer: &mut Normalizer, turn: &mut T
         }
         sink.send(turn, &stream.frames()).await;
         if let Err(error) = read {
-            eprintln!("[{tag}] Stream error: {error}");
+            warn!("[{tag}] Stream error: {error}");
             return Some(if error.is_empty() { "stream interrupted".into() } else { error });
         }
         if last {
@@ -643,6 +669,7 @@ pub async fn collect_summary(answer: Answer, out: OutFormat, streams: bool) -> R
 
 async fn each_payload(mut answer: Answer, mut take: impl FnMut(&Value) -> Result<(), String>) -> Result<(), String> {
     let (mut reader, mut payloads) = (sse::Reader::default(), Vec::new());
+    answer.as_events();
     loop {
         let chunk = answer.chunk().await?;
         let read = match &chunk {
@@ -672,11 +699,12 @@ impl Gateway {
                 let config = self.store.load();
                 let profiles = config.as_ref().map_or(&Value::Null, |c| &c["profiles"]);
                 let ask_native = async { self.ask_evaluator(call, chosen, payload.clone(), ir, &model).await.unwrap_or_else(goalcheck::Native::Malformed) };
-                let both = async { tokio::join!(ask_native, goalcheck::ask_jev(&self.client, policy, profiles, &payload, &condition)) };
-                let (native, jev) = tokio::time::timeout(policy.total_timeout, both).await.unwrap_or_else(|_| {
-                    let late = format!("Request timed out after {}ms", policy.total_timeout.as_millis());
-                    (goalcheck::Native::Malformed(late.clone()), goalcheck::Jev::Failed(late))
-                });
+                // Each half has the limit of its own: one that hangs must not hide the answer of the other.
+                let late = || format!("Request timed out after {}ms", policy.total_timeout.as_millis());
+                let ask_jev = goalcheck::ask_jev(&self.client, policy, profiles, &payload, &condition);
+                let (native, jev) = tokio::join!(tokio::time::timeout(policy.total_timeout, ask_native), tokio::time::timeout(policy.total_timeout, ask_jev));
+                let native = native.unwrap_or_else(|_| goalcheck::Native::Malformed(late()));
+                let jev = jev.unwrap_or_else(|_| goalcheck::Jev::Failed(late()));
                 (goalcheck::combine(&native, &jev, policy), condition, native.to_json(), jev.scores())
             }
             goalcheck::Evaluator::Unsupported(reason) => {
@@ -686,7 +714,7 @@ impl Gateway {
             goalcheck::Evaluator::No => unreachable!("only an evaluator request comes here"),
         };
         let latency = started.elapsed().as_millis() as u64;
-        println!("[llm-switcher:goal-check] session={} native={} verdict={} ({latency}ms)", js::head16(&session, 16), native["ok"], decision.kind);
+        say!("[llm-switcher:goal-check] session={} native={} verdict={} ({latency}ms)", js::head16(&session, 16), native["ok"], decision.kind);
         self.log_goal(json!({
             "sessionId": session, "condition": js::head16(&condition, 300), "nativeVerdict": native, "jevScores": scores, "verdict": decision.ok,
             "verdictType": decision.kind, "reason": decision.reason, "latencyMs": latency,
@@ -764,7 +792,7 @@ impl Gateway {
         let next = compacted.history(history);
         let bytes = |list: &[Value]| list.iter().map(|v| js::to_json(v).len() + 1).sum::<usize>() + 1;
         let how = if policy.model.is_empty() { "deterministic prefix cached; no model called" } else { "configured summary requested" };
-        println!("[llm-switcher] idle compact {short} [{}]: {} -> {} bytes; {how}", chosen.key, bytes(history), bytes(&next));
+        say!("[llm-switcher] idle compact {short} [{}]: {} -> {} bytes; {how}", chosen.key, bytes(history), bytes(&next));
         if !policy.model.is_empty() {
             self.summarize(format, call, payload, field, chosen, &policy, key.clone(), generation, compacted, ir);
         }
@@ -798,16 +826,16 @@ impl Gateway {
             };
             let summary = match tokio::time::timeout(Duration::from_secs(30), ask).await.unwrap_or_else(|_| Err("summary-timeout".into())) {
                 Ok(summary) => summary,
-                Err(code) => return eprintln!("[llm-switcher] idle compact {short}: {code}"),
+                Err(code) => return warn!("[llm-switcher] idle compact {short}: {code}"),
             };
             let config = this.store.load();
             let live = idle::policy(config.as_deref());
             let profile = config.as_ref().map_or(&Value::Null, |c| &c["profiles"][&chosen.key]);
             if live != policy || idle::cache_key(format, &headers, &prefix, &chosen.key, profile, &live).as_ref() != Some(&key) {
-                return println!("[llm-switcher] idle compact {short}: summary discarded after configuration change");
+                return say!("[llm-switcher] idle compact {short}: summary discarded after configuration change");
             }
             let stored = this.idle.upgrade(&key, &generation, compacted.with_summary(&summary), &policy);
-            println!("[llm-switcher] idle compact {short}: summary {}", if stored { "cached" } else { "discarded after a newer generation or history change" });
+            say!("[llm-switcher] idle compact {short}: summary {}", if stored { "cached" } else { "discarded after a newer generation or history change" });
         });
     }
 }
@@ -847,7 +875,14 @@ async fn count_upstream(gateway: &Gateway, call: &Call, profile: &Value, payload
     } else {
         heal_anthropic(&mut body);
     }
-    let count = gateway.post(&url, headers, js::to_json(&body).into()).await.ok()?.json().await.ok()?;
+    let answer = gateway.post(&url, headers, js::to_json(&body).into()).await.map_err(|failed| {
+        let what = match failed {
+            Failed::Network(error) => error,
+            Failed::Status { status, .. } => format!("HTTP {status}"),
+        };
+        gateway.debug(|| format!("count_tokens upstream failed, using an estimate: {what}"));
+    });
+    let count = answer.ok()?.json().await.ok()?;
     Some(count["input_tokens"].clone()).filter(Value::is_number)
 }
 

@@ -92,13 +92,13 @@ impl Capture {
             Ok(false) => {
                 let mut refused = self.refused.lock().unwrap();
                 if !std::mem::replace(&mut *refused, true) {
-                    eprintln!(
+                    warn!(
                         "[blindfold] capture refused: {} is a symlink or is owned by another account. Nothing is recorded.",
                         self.dir.display()
                     );
                 }
             }
-            Err(err) => eprintln!("[blindfold] capture failed: {err}"),
+            Err(err) => warn!("[blindfold] capture failed: {err}"),
         }
     }
 

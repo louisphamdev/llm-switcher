@@ -4,7 +4,8 @@
 //   node admin-worker.mjs migrate            rewrites a config.json of an older release
 //   node admin-worker.mjs serve --port N     answers /api/* and /_job/* for the gateway on port N
 //
-// serve prints {"port": P} first: its own loopback port. After an update it prints {"event":"updated"}.
+// serve prints {"port": P} first: its own loopback port. After an update it prints
+// {"event":"restart"} when the program of the gateway is new, or else {"event":"reload"}.
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { serveAdmin, routeApi, startup, updateAtStart } from './admin.mjs';
@@ -27,14 +28,18 @@ function migrate() {
 
 const jobs = {
   startup,
-  autoupdate: async () => ({ updated: await updateAtStart() }),
+  autoupdate: async () => {
+    const result = await updateAtStart();
+    if (result?.updated && !result.restarts) say({ event: 'reload' });
+    return { restarts: Boolean(result?.restarts) };
+  },
   'tool-version': ({ tool, userAgent }) => checkVersionAndRefresh(tool, { 'user-agent': userAgent }, STATE_DIR)
 };
 
 function serve() {
   // reconcileBlindfold asks the gateway to run the interceptor in its own process.
   process.env.LLM_SWITCHER_EMBEDDED = '1';
-  serveAdmin({ port: resolvePort(), updated: () => say({ event: 'updated' }) });
+  serveAdmin({ port: resolvePort(), updated: ({ restarts }) => say({ event: restarts ? 'restart' : 'reload' }) });
   const token = Buffer.from(readAdminToken());
 
   const route = async (req, res) => {

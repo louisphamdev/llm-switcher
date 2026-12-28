@@ -114,7 +114,7 @@ pub fn run(args: &Args) -> i32 {
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("[blindfold] cannot start: {err}");
+            warn!("[blindfold] cannot start: {err}");
             return 1;
         }
     };
@@ -122,7 +122,7 @@ pub fn run(args: &Args) -> i32 {
         match serve(args).await {
             Ok(()) => 0,
             Err(message) => {
-                eprintln!("[blindfold] {message}");
+                warn!("[blindfold] {message}");
                 1
             }
         }
@@ -177,11 +177,11 @@ pub async fn start(options: Options) -> Result<Running, String> {
         leaving,
     });
     let listener = TcpListener::bind(("127.0.0.1", this.port)).await.map_err(|e| format!("cannot listen on {}: {e}", this.port))?;
-    println!("[blindfold] proxy on http://127.0.0.1:{}", this.port);
-    println!("[blindfold] intercepts {}", routes::hosts().collect::<Vec<_>>().join(", "));
+    say!("[blindfold] proxy on http://127.0.0.1:{}", this.port);
+    say!("[blindfold] intercepts {}", routes::hosts().collect::<Vec<_>>().join(", "));
     let tools = this.tools().join(",");
-    println!("[blindfold] api paths -> http://{} for {}", this.gateway, if tools.is_empty() { "no tool" } else { &tools });
-    println!("[blindfold] every other path is re-originated to its own host; local destinations are refused");
+    say!("[blindfold] api paths -> http://{} for {}", this.gateway, if tools.is_empty() { "no tool" } else { &tools });
+    say!("[blindfold] every other path is re-originated to its own host; local destinations are refused");
 
     let accept = tokio::spawn(async move {
         loop {
@@ -192,7 +192,7 @@ pub async fn start(options: Options) -> Result<Running, String> {
                 }
                 // Out of file descriptors, for one: wait for some to close.
                 Err(err) => {
-                    eprintln!("[blindfold] proxy error: {err}");
+                    warn!("[blindfold] proxy error: {err}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
@@ -293,7 +293,7 @@ impl Interceptor {
 
     fn log(&self, line: impl FnOnce() -> String) {
         if self.verbose {
-            println!("[blindfold] {}", line());
+            say!("[blindfold] {}", line());
         }
     }
 
@@ -349,7 +349,7 @@ impl Interceptor {
     fn reload_tools(&self, request: &Request<Incoming>) -> Answer {
         let token = self.token();
         let given = request.headers().get("x-llm-switcher-token").map(HeaderValue::as_bytes).unwrap_or_default();
-        if token.is_empty() || given != token.as_bytes() {
+        if token.is_empty() || aws_lc_rs::constant_time::verify_slices_are_equal(given, token.as_bytes()).is_err() {
             return json_answer(403, &json!({ "ok": false, "error": "forbidden" }));
         }
         let parsed = std::fs::read(&self.config)
@@ -403,7 +403,7 @@ impl Interceptor {
     fn report_refusal(&self, target: &str, reason: &str) {
         let mut seen = self.refused.lock().unwrap();
         if seen.len() <= 1000 && seen.insert(target.to_owned()) {
-            eprintln!("[blindfold] refused CONNECT {target}: {reason}");
+            warn!("[blindfold] refused CONNECT {target}: {reason}");
         }
     }
 
@@ -466,7 +466,8 @@ impl Interceptor {
         };
         let stream = connect_any(&addresses, IDLE).await?;
         let name = ServerName::try_from(host.to_owned()).map_err(std::io::Error::other)?;
-        Ok(Box::new(self.connector.connect(name, stream).await?))
+        let shaken = tokio::time::timeout(IDLE, self.connector.connect(name, stream)).await;
+        Ok(Box::new(shaken.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake timed out"))??))
     }
 
     /// Dropping the answer drops this connection too, so an upstream never keeps streaming to a

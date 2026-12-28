@@ -179,12 +179,12 @@ pub struct Lab {
 }
 
 fn log(message: &str) {
-    eprintln!("[llm-switcher:contract] {message}");
+    warn!("[llm-switcher:contract] {message}");
 }
 
 fn bearer(key: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
+    if let Ok(value) = super::request::value(&format!("Bearer {key}")) {
         headers.insert(AUTHORIZATION, value);
     }
     headers
@@ -265,8 +265,10 @@ impl Lab {
         }
     }
 
-    async fn send(&self, lab: &ContractLab, half: Half) {
-        let mut body = json!({ "toolRequest": mask_half(&half.request), "toolResponse": mask_half(&half.response) });
+    async fn send(&self, lab: &ContractLab, mut half: Half) {
+        // Up to 8 MB of text: the other streams must not wait for it.
+        let (request, response) = (std::mem::take(&mut half.request), std::mem::take(&mut half.response));
+        let Ok(mut body) = tokio::task::spawn_blocking(move || json!({ "toolRequest": mask_half(&request), "toolResponse": mask_half(&response) })).await else { return };
         if !half.tool_version.is_empty() {
             body["toolVersion"] = half.tool_version.into();
         }

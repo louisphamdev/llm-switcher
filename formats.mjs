@@ -1813,7 +1813,19 @@ export function recordGeminiPadding(ir, upBody, gemini) {
   ir._vocab = null;
 }
 
-function toGeminiSchema(schema, root, seen) {
+// A $ref is replaced by its target, so a small schema whose definitions name each other can grow without
+// end. What is left out past these limits takes any value.
+const GEMINI_SCHEMA_DEPTH = 200;
+const GEMINI_SCHEMA_NODES = 20_000;
+
+function toGeminiSchema(schema, root, seen = { refs: new Set(), depth: 0, nodes: 0 }) {
+  if (seen.depth === GEMINI_SCHEMA_DEPTH || seen.nodes === GEMINI_SCHEMA_NODES) return {};
+  seen.depth++;
+  seen.nodes++;
+  try { return geminiSchemaNode(schema, root, seen); } finally { seen.depth--; }
+}
+
+function geminiSchemaNode(schema, root, seen) {
   const nested = Boolean(root);
   const emptyProperties = () => (nested ? { ...GEMINI_PLACEHOLDER_PROPERTIES } : {});
   // Shorthand left by some MCP servers: a bare "object"/"string" where a Schema belongs.
@@ -1825,15 +1837,14 @@ function toGeminiSchema(schema, root, seen) {
   // The same hole as the string shorthand above: an empty schema has no type Vertex can read.
   if (Object.keys(schema).length === 0) return { type: 'object', properties: emptyProperties() };
   root = root || schema;
-  seen = seen || new Set();
-  if (seen.has(schema)) return {};
+  if (seen.refs.has(schema)) return {};
   // Inline local $refs: Vertex/GenAI function declarations do not support $ref/$defs.
   if (typeof schema.$ref === 'string') {
     const target = resolveLocalRef(root, schema.$ref);
     if (!target) return {};
-    seen.add(schema);
+    seen.refs.add(schema);
     const merged = toGeminiSchema(target, root, seen);
-    seen.delete(schema);
+    seen.refs.delete(schema);
     const extra = {};
     for (const [k, v] of Object.entries(schema)) {
       if (k !== '$ref' && (k === 'description' || k === 'title' || k === 'default' || k === 'example')) extra[k] = v;

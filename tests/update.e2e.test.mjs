@@ -11,7 +11,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { launchBrowser, skipReason } from './cdp.mjs';
-import { spawnGateway } from './gateway-process.mjs';
+import { gatewayProgram, runsRust, spawnGateway } from './gateway-process.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -38,8 +38,8 @@ function bumpVersion(dir, version) {
 }
 
 // The npm registry answer only drives the dashboard notice; a git checkout updates from git.
-async function registry(t, version) {
-  const srv = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ version })); });
+async function registry(t, version, delay = 0) {
+  const srv = http.createServer((req, res) => setTimeout(() => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ version })); }, delay));
   await new Promise(r => srv.listen(0, '127.0.0.1', r));
   t.after(() => srv.close());
   return `http://127.0.0.1:${srv.address().port}/`;
@@ -49,7 +49,7 @@ async function registry(t, version) {
 const made = [];
 after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
 
-async function fixture(t, { registryUrl = 'http://127.0.0.1:9/' } = {}) {
+async function fixture(t, { registryUrl = 'http://127.0.0.1:9/', env: extraEnv = {} } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'llmsw-update-e2e-'));
   made.push(base);
   const upstream = path.join(base, 'upstream.git');
@@ -78,10 +78,18 @@ async function fixture(t, { registryUrl = 'http://127.0.0.1:9/' } = {}) {
     port, blindfold: { port: await freePort() }, activeProfiles: { anthropic: null, responses: null, 'openai-chat': null, vertex: null },
     profiles: { plain: { name: 'Plain', mode: 'convert', inFormat: 'auto', baseURL: 'http://127.0.0.1:9/v1', apiKey: 'k', defaultModels: { opus: 'o' } } }
   }, null, 2));
+  // The Rust gateway of this installation is a file of its own, so a release can replace it.
+  const program = path.join(install, 'bin', path.basename(gatewayProgram));
+  const buildProgram = () => {
+    fs.mkdirSync(path.dirname(program), { recursive: true });
+    fs.copyFileSync(gatewayProgram, `${program}.new`);
+    fs.renameSync(`${program}.new`, program);
+  };
+  if (runsRust) buildProgram();
   const env = {
-    ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
+    ...process.env, LLM_SWITCHER_GATEWAY_BIN: runsRust ? program : '', HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
     LLM_SWITCHER_CONFIG: cfgPath, LLM_SWITCHER_STATE_DIR: data, LLM_SWITCHER_BLINDFOLD_CERTS: path.join(data, 'certs'),
-    LLM_SWITCHER_PORT: '', PORT: '', LLM_SWITCHER_REGISTRY_URL: registryUrl
+    LLM_SWITCHER_PORT: '', PORT: '', LLM_SWITCHER_REGISTRY_URL: registryUrl, ...extraEnv
   };
 
   let proc = null;
@@ -93,14 +101,17 @@ async function fixture(t, { registryUrl = 'http://127.0.0.1:9/' } = {}) {
     port,
     log: () => log,
     pid,
-    release(version) {
+    release(version, { program: withProgram = true } = {}) {
+      if (runsRust && withProgram) buildProgram();
       bumpVersion(publisher, version);
       git(publisher, 'add', '-A');
       git(publisher, ...ID, 'commit', '-q', '-m', `v${version}`);
       git(publisher, 'push', '-q', 'origin', 'main');
     },
     async start(...extra) {
-      proc = spawnGateway(['--port', String(port), ...extra], { env, stdio: ['ignore', 'pipe', 'pipe'] }, install);
+      const options = { env, stdio: ['ignore', 'pipe', 'pipe'] };
+      const args = ['--port', String(port), ...extra];
+      proc = runsRust ? spawn(program, ['gateway', '--root', install, ...args], options) : spawnGateway(args, options, install);
       proc.stdout.on('data', d => { log += d; });
       proc.stderr.on('data', d => { log += d; });
       return proc;
@@ -187,6 +198,34 @@ test('switch update asks the running gateway and waits for the new one', { timeo
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /runs v9\.9\.11/);
   assert.equal((await (await fx.api('/api/version')).json()).current, '9.9.11');
+});
+
+// The Rust gateway reads the JavaScript for each action. A restart for it would cut open requests for nothing.
+test('a release with no new gateway program is used without a restart', { timeout: 90000, skip: !runsRust && 'the Node gateway restarts for each release' }, async (t) => {
+  const fx = await fixture(t);
+  await fx.start();
+  const pid = await fx.waitFor(fx.pid, 'the gateway');
+  fx.release('9.9.13', { program: false });
+  const r = await fx.cli('update');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Updated v\S+ -> v9\.9\.13\..*program did not change/);
+  await fx.waitFor(async () => (await (await fx.api('/api/version')).json()).current === '9.9.13', 'the new admin API');
+  assert.equal(await fx.pid(), pid);
+});
+
+// The Rust gateway stops its Node process when nobody waits for an answer. Half of an update must not stay.
+test('an update goes on when the client that asked for it leaves', { timeout: 90000 }, async (t) => {
+  const fx = await fixture(t, { registryUrl: await registry(t, '0.0.1', 2000), env: { LLM_SWITCHER_ADMIN_IDLE_MS: '300' } });
+  await fx.start();
+  await fx.waitFor(fx.pid, 'the gateway');
+  fx.release('9.9.14');
+  const leaving = new AbortController();
+  const asked = fx.api('/api/update', { method: 'POST', body: '{}', signal: leaving.signal }).then(r => r.text());
+  await sleep(1000);
+  leaving.abort();
+  await assert.rejects(asked);
+  // The first answer is still on its way at the handover: its connection must not keep the old gateway in use.
+  await fx.waitFor(async () => (await (await fx.api('/api/version').catch(() => null))?.json())?.current === '9.9.14', 'the release');
 });
 
 test('the dashboard Update now button installs the release and reloads on the new gateway', { timeout: 90000, skip: skipReason() }, async (t) => {

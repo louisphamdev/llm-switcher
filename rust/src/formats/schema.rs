@@ -155,7 +155,20 @@ pub fn padded_tools(body: &Value) -> Vec<(String, Value)> {
 
 /// JSON Schema to the OpenAPI subset of Gemini.
 pub fn to_gemini(schema: &Value) -> Value {
-    gemini_node(schema, None, &mut Vec::new())
+    gemini_node(schema, None, &mut Expansion::default())
+}
+
+/// A `$ref` is replaced by its target, so a small schema whose definitions name each other can grow without
+/// end. What is left out past these limits takes any value.
+const MAX_DEPTH: usize = 200;
+const MAX_NODES: usize = 20_000;
+
+#[derive(Default)]
+struct Expansion {
+    /// The references that are being replaced now.
+    refs: Vec<*const Value>,
+    depth: usize,
+    nodes: usize,
 }
 
 fn is_gemini_key(key: &str) -> bool {
@@ -199,7 +212,18 @@ fn enum_strings(values: &Value) -> Value {
     values.as_array().into_iter().flatten().filter(|v| !v.is_null()).map(js::to_string).collect()
 }
 
-fn gemini_node(schema: &Value, root: Option<&Value>, seen: &mut Vec<*const Value>) -> Value {
+fn gemini_node(schema: &Value, root: Option<&Value>, seen: &mut Expansion) -> Value {
+    if seen.depth == MAX_DEPTH || seen.nodes == MAX_NODES {
+        return json!({});
+    }
+    seen.depth += 1;
+    seen.nodes += 1;
+    let node = expand_node(schema, root, seen);
+    seen.depth -= 1;
+    node
+}
+
+fn expand_node(schema: &Value, root: Option<&Value>, seen: &mut Expansion) -> Value {
     let empty = || if root.is_some() { placeholder_properties() } else { json!({}) };
     let node = match schema {
         // Some MCP servers leave a bare "object" or "string" where a schema belongs.
@@ -210,14 +234,14 @@ fn gemini_node(schema: &Value, root: Option<&Value>, seen: &mut Vec<*const Value
         other => return other.clone(),
     };
     let tree = root.unwrap_or(schema);
-    if seen.contains(&std::ptr::from_ref(schema)) {
+    if seen.refs.contains(&std::ptr::from_ref(schema)) {
         return json!({});
     }
     if let Some(reference) = schema["$ref"].as_str() {
         let Some(target) = resolve_local_ref(tree, reference) else { return json!({}) };
-        seen.push(schema);
+        seen.refs.push(schema);
         let mut merged = gemini_node(target, Some(tree), seen);
-        seen.pop();
+        seen.refs.pop();
         for key in ["description", "title", "default", "example"] {
             if let (Some(value), Some(out)) = (node.get(key), merged.as_object_mut()) {
                 out.insert(key.into(), value.clone());
@@ -310,4 +334,26 @@ fn gemini_node(schema: &Value, root: Option<&Value>, seen: &mut Vec<*const Value
         }
     }
     out.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count(v: &Value) -> usize {
+        1 + match v {
+            Value::Array(items) => items.iter().map(count).sum(),
+            Value::Object(fields) => fields.values().map(count).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn definitions_that_name_each_other_end_at_a_limit() {
+        let fields: Map<_, _> = (0..10).map(|i| (format!("p{i}"), json!({ "$ref": "#/$defs/N" }))).collect();
+        let wide = json!({ "$ref": "#/$defs/N", "$defs": { "N": { "type": "object", "properties": fields } } });
+        assert!(count(&to_gemini(&wide)) < 100_000);
+        let links: Map<_, _> = (0..50_000).map(|i| (i.to_string(), json!({ "$ref": format!("#/$defs/{}", i + 1) }))).collect();
+        assert_eq!(to_gemini(&json!({ "$ref": "#/$defs/0", "$defs": links })), json!({}));
+    }
 }

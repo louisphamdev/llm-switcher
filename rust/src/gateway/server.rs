@@ -59,12 +59,17 @@ fn is_upgrade(headers: &HeaderMap) -> bool {
     header(headers, "upgrade").eq_ignore_ascii_case("websocket") && header(headers, "connection").to_ascii_lowercase().contains("upgrade")
 }
 
+/// A base URL that ends with a slash gives `//v1/messages`.
+fn one_slash(path: &str) -> &str {
+    &path[path.bytes().take_while(|b| *b == b'/').count().saturating_sub(1)..]
+}
+
 async fn route(gateway: &Arc<Gateway>, mut request: Request<Incoming>) -> Reply {
     if is_upgrade(request.headers()) {
         return upgrade(gateway, &mut request);
     }
     let (parts, body) = request.into_parts();
-    let path = parts.uri.path().to_owned();
+    let path = one_slash(parts.uri.path()).to_owned();
     if let Some(error) = refuse_origin(&parts.headers, gateway.port) {
         discard(body);
         return json_reply(403, &json!({ "error": error }));
@@ -140,7 +145,7 @@ fn upgrade(gateway: &Arc<Gateway>, request: &mut Request<Incoming>) -> Reply {
     if let Some(error) = refuse_origin(request.headers(), gateway.port) {
         return refuse(403, error.into());
     }
-    let path = request.uri().path();
+    let path = one_slash(request.uri().path());
     if path != "/v1/responses" && path != "/responses" {
         return refuse(404, format!("Not found: {} {path}", request.method()));
     }
@@ -347,18 +352,28 @@ impl Gateway {
         if !(name.contains("claude") || name.contains("codex")) || !version.starts_with(|c: char| c.is_ascii_digit()) {
             return;
         }
+        let key = (tool, version.to_owned());
         let mut seen = self.tools_seen.lock().unwrap();
-        let known = seen.get(tool).is_some_and(|(v, at)| v == version && at.is_none_or(|at| at.elapsed() < RETRY));
-        if known {
+        if seen.get(&key).is_some_and(|at| at.is_none_or(|at| at.elapsed() < RETRY)) {
             return;
+        }
+        // The caller writes its own version: without a limit, it could start one job after the other.
+        if seen.len() >= 16 {
+            seen.retain(|_, at| at.is_some_and(|at| at.elapsed() < RETRY));
+            if seen.len() >= 16 {
+                return;
+            }
         }
         let cache = std::fs::read(self.store.paths.state.join("catalog-cache.json")).ok().and_then(|b| js::parse(&b).ok()).unwrap_or_default();
         let current = cache[tool]["lastSeenVersion"] == version;
-        seen.insert(tool, (version.to_owned(), (!current).then(Instant::now)));
+        seen.insert(key, (!current).then(Instant::now));
         drop(seen);
         if !current {
             let (this, input) = (self.clone(), json!({ "tool": tool, "userAgent": agent }));
-            tokio::spawn(async move { this.worker.job("tool-version", &input).await });
+            tokio::spawn(async move {
+                let _one = this.catalog.lock().await;
+                this.worker.job("tool-version", &input).await;
+            });
         }
     }
 }
@@ -385,6 +400,11 @@ mod tests {
         for origin in ["http://localhost:3457", "https://evil.test", "null", "http://127.0.0.1", ""] {
             assert!(refused("127.0.0.1:3456", Some(origin)), "{origin}");
         }
+    }
+
+    #[test]
+    fn a_path_starts_with_one_slash() {
+        assert_eq!(["/v1/messages", "//v1/messages", "///", "/", ""].map(one_slash), ["/v1/messages", "/v1/messages", "/", "/", ""]);
     }
 
     #[test]

@@ -54,7 +54,11 @@ pub fn handshake(gateway: &Gateway, headers: &HeaderMap, query: Option<&str>) ->
     reply
 }
 
-type History = Mutex<VecDeque<(String, Vec<Value>)>>;
+/// Eight answers of a long session share its items: a copy for each would hold hundreds of megabytes.
+type Items = Vec<Arc<Value>>;
+type History = Mutex<VecDeque<(String, Items)>>;
+/// The turns that may wait. Each can be as large as a whole request.
+const WAITING: usize = 32;
 
 struct Session {
     gateway: Arc<Gateway>,
@@ -87,7 +91,7 @@ pub async fn serve(gateway: Arc<Gateway>, upgraded: Upgraded, headers: HeaderMap
     // Each turn remembers how many cancels came before it: one cancel stops the running turn and every
     // turn that waits.
     let (cancel, cancelled) = watch::channel(0u64);
-    let (turns, mut waiting) = mpsc::unbounded_channel::<(Value, u64)>();
+    let (turns, mut waiting) = mpsc::channel::<(Value, u64)>(WAITING);
     let session = Arc::new(Session { gateway, headers, query, sink: sink.clone(), history: Mutex::default() });
     let runner = tokio::spawn(async move {
         while let Some((message, born)) = waiting.recv().await {
@@ -125,14 +129,19 @@ pub async fn serve(gateway: Arc<Gateway>, upgraded: Upgraded, headers: HeaderMap
                     let message = match js::parse(&frame.payload) {
                         Ok(message) => message,
                         Err(error) => {
-                            eprintln!("[llm-switcher:ws] Bad WS message JSON: {error}");
+                            warn!("[llm-switcher:ws] Bad WS message JSON: {error}");
                             continue;
                         }
                     };
                     let or_empty = |v: &Value| if js::truthy(v) { v.clone() } else { json!({}) };
                     let echo = match js::text(&message["type"]) {
                         "response.create" => {
-                            let _ = turns.send((message, *cancel.borrow()));
+                            let born = *cancel.borrow();
+                            if turns.try_send((message, born)).is_err() {
+                                // 1013: try again later.
+                                sink.bytes(close_frame(&1013u16.to_be_bytes())).await;
+                                break 'read;
+                            }
                             continue;
                         }
                         "response.cancel" => {
@@ -158,12 +167,13 @@ pub async fn serve(gateway: Arc<Gateway>, upgraded: Upgraded, headers: HeaderMap
     let _ = write.await;
 }
 
-fn input_items(input: &Value) -> Vec<Value> {
-    match input {
+fn input_items(input: Value) -> Items {
+    let items = match input {
         Value::String(text) if !text.is_empty() => vec![json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": text }] })],
-        Value::Array(items) => items.clone(),
+        Value::Array(items) => items,
         _ => Vec::new(),
-    }
+    };
+    items.into_iter().map(Arc::new).collect()
 }
 
 impl Session {
@@ -183,9 +193,9 @@ impl Session {
         self.sink.bytes(out).await;
     }
 
-    fn remember(&self, response: &Value, output: &Value, mut input: Vec<Value>) {
+    fn remember(&self, response: &Value, output: &Value, mut input: Items) {
         let Some(id) = js::non_empty(&response["id"]) else { return };
-        input.extend(output.as_array().into_iter().flatten().filter(|i| REPLAYED.contains(&js::text(&i["type"]))).cloned());
+        input.extend(output.as_array().into_iter().flatten().filter(|i| REPLAYED.contains(&js::text(&i["type"]))).cloned().map(Arc::new));
         let mut history = self.history.lock().unwrap();
         history.retain(|(known, _)| *known != id);
         history.push_back((id, input));
@@ -194,7 +204,7 @@ impl Session {
         }
     }
 
-    fn remember_from(&self, frames: &[Frame], input: Vec<Value>) {
+    fn remember_from(&self, frames: &[Frame], input: Items) {
         if let Some(done) = frames.iter().find(|f| f.event == Some("response.completed")) {
             let response = &done.data["response"];
             self.remember(response, &response["output"], input);
@@ -214,7 +224,7 @@ impl Session {
             Ok(None) => return self.failed(&model, "Proxy is currently OFF for responses.", "server_error").await,
             Err(error) => return self.failed(&model, &error, "server_error").await,
         };
-        let mut input = input_items(&payload["input"]);
+        let mut input = input_items(payload["input"].take());
         if js::truthy(&payload["previous_response_id"]) {
             let id = js::to_string(&payload["previous_response_id"]);
             let earlier = self.history.lock().unwrap().iter().find(|(known, _)| *known == id).map(|(_, items)| items.clone());
@@ -231,7 +241,7 @@ impl Session {
         if let Some(fields) = payload.as_object_mut() {
             fields.shift_remove("previous_response_id");
         }
-        payload["input"] = input.clone().into();
+        payload["input"] = input.iter().map(|item| Value::clone(item)).collect();
 
         let mapped = map_model(&model, &chosen.profile, ClientFormat::Responses);
         if self.gateway.bifrost.crosses(&self.gateway.client, &self.headers, &chosen.profile, &mapped).await {
@@ -241,7 +251,7 @@ impl Session {
     }
 
     /// A `generate: false` frame hands over the tools of the session. It needs no model.
-    async fn warm_up(&self, model: &str, input: Vec<Value>) {
+    async fn warm_up(&self, model: &str, input: Items) {
         let mut stream = Stream::new(ClientFormat::Responses, if model.is_empty() { "main" } else { model }, Tools::default());
         stream.start();
         stream.finish(Some(Finish::Stop), &Stats::default());
@@ -250,7 +260,7 @@ impl Session {
         self.send(&frames).await;
     }
 
-    async fn convert(&self, chosen: &Chosen, payload: Value, input: Vec<Value>, asked: &str, model: &str) {
+    async fn convert(&self, chosen: &Chosen, payload: Value, input: Items, asked: &str, model: &str) {
         let (gateway, format) = (&self.gateway, ClientFormat::Responses);
         let mut ir = match parse::parse(format, &payload, false) {
             Ok(ir) => ir,
@@ -259,7 +269,7 @@ impl Session {
         ir.stream = true;
         let out = out_format(&chosen.profile, model);
         let title = js::non_empty(&chosen.profile["name"]).unwrap_or_else(|| chosen.key.clone());
-        println!("[llm-switcher:ws] responses -> {} \"{asked}\" -> \"{model}\" [{title}]", out_name(out));
+        say!("[llm-switcher:ws] responses -> {} \"{asked}\" -> \"{model}\" [{title}]", out_name(out));
         let entry = json!({ "clientFormat": "responses-ws", "outFormat": out_name(out), "profile": chosen.key, "model": model, "stream": true, "requestPreview": preview(&ir) });
         let mut turn = Turn::new(gateway, entry);
 
@@ -280,16 +290,17 @@ impl Session {
         }
         let compacts = ir.compaction;
         drop((ir, payload));
+        gateway.debug_request(&format!("{}:ws", chosen.key), format, out, &prepared);
 
         let (mut answer, tools) = match gateway.ask(prepared, chosen, model).await {
             Ok(answer) => answer,
             Err(Failed::Network(error)) => {
-                eprintln!("[{}:ws] Network error: {error}", chosen.key);
+                warn!("[{}:ws] Network error: {error}", chosen.key);
                 turn.fail(502, &error);
                 return self.failed(model, &format!("Failed to connect to upstream: {error}"), "server_error").await;
             }
             Err(Failed::Status { status, text, .. }) => {
-                eprintln!("[{}:ws] Error HTTP {status}: {}", chosen.key, js::head16(&text, 500));
+                warn!("[{}:ws] Error HTTP {status}: {}", chosen.key, js::head16(&text, 500));
                 turn.fail(status, &text);
                 let message = Some(upstream_message(&text)).filter(|m| !m.is_empty()).unwrap_or_else(|| format!("Upstream HTTP {status}"));
                 return self.failed(model, &message, responses_code(status, &message)).await;
@@ -318,7 +329,7 @@ impl Session {
 
     /// intact speaks HTTP and keeps no state of a socket, so the turn is one request with the whole
     /// conversation, and each event goes back unchanged.
-    async fn cross(&self, chosen: &Chosen, mut payload: Value, input: Vec<Value>, model: &str) {
+    async fn cross(&self, chosen: &Chosen, mut payload: Value, input: Items, model: &str) {
         let entry = json!({ "clientFormat": "responses-ws", "outFormat": "bifrost", "profile": chosen.key, "model": model, "stream": true, "requestPreview": "(bifrost)" });
         let mut turn = Turn::new(&self.gateway, entry);
         let headers = compaction::expand(&mut payload).and_then(|_| request::bifrost_headers(&self.headers, &chosen.profile));

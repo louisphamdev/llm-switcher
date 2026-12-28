@@ -125,3 +125,27 @@ export async function applyUpdate({
   }
   return r;
 }
+
+// The Rust gateway names its program file and the size and time that the file had at the start. Null for
+// the Node gateway.
+function newProgram({ LLM_SWITCHER_PROGRAM: file, LLM_SWITCHER_PROGRAM_STAMP: stamp } = process.env) {
+  if (!file) return null;
+  try {
+    const { size, mtimeMs } = fs.statSync(file, { bigint: true });
+    return `${size}:${mtimeMs}` !== stamp;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * applyUpdate for a running gateway. `restarts` tells whether the gateway starts again: the Node gateway
+ * does for every update, the Rust gateway only for a new program. It reads the JavaScript for each action.
+ */
+export async function updateGateway(options) {
+  const r = await applyUpdate(options);
+  const replaced = newProgram();
+  if (replaced === null) return { ...r, restarts: r.updated };
+  if (r.updated && !replaced) return { ...r, restarts: false, reason: `${r.reason} The gateway program did not change. Build it again when this release changes rust/.` };
+  return replaced && !r.updated ? { ...r, updated: true, restarts: true, reason: 'A new gateway program is on disk.' } : { ...r, restarts: replaced };
+}

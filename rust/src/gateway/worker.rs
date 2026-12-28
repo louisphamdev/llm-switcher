@@ -1,30 +1,28 @@
 //! The admin API writes the configuration of Claude Code and Codex, and that code stays in Node. It runs
 //! only while somebody uses the dashboard or the CLI, so it holds no memory for the rest of the day.
 
-use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
-use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::header::{HOST, HeaderValue};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 
-use super::reply::{Reply, json_reply};
+use super::Program;
+use super::reply::{Reply, cut, json_reply, piped};
 use super::request::TOKEN_HEADER;
 use super::store::Paths;
 use crate::js;
 use crate::net::{Body, Client, full};
 
 const START_LIMIT: Duration = Duration::from_secs(20);
+const MIGRATE_LIMIT: Duration = Duration::from_secs(60);
 
 struct Running {
     child: Child,
@@ -34,6 +32,7 @@ struct Running {
 pub struct Worker {
     client: Arc<Client>,
     script: std::path::PathBuf,
+    program: Arc<Program>,
     port: u16,
     token: String,
     idle: Duration,
@@ -41,8 +40,8 @@ pub struct Worker {
     /// Open calls, and how many there were: the worker stops when both stay the same for `idle`.
     open: AtomicUsize,
     calls: AtomicU64,
-    /// An update put new code on the disk.
-    pub updated: Notify,
+    /// An update put a new program on the disk.
+    pub restart: Notify,
 }
 
 fn node() -> std::ffi::OsString {
@@ -55,23 +54,44 @@ fn script(paths: &Paths) -> std::path::PathBuf {
 
 /// Rewrites a config of an older release, before the first request needs it.
 pub fn migrate(paths: &Paths) -> Result<(), String> {
-    let run = std::process::Command::new(node()).arg(script(paths)).arg("migrate").stdin(Stdio::null()).output();
-    let output = run.map_err(|e| format!("cannot run node to migrate {}: {e}", paths.config.display()))?;
-    if output.status.success() {
+    let config = paths.config.display();
+    let mut command = std::process::Command::new(node());
+    command.arg(script(paths)).arg("migrate").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| format!("cannot run node to migrate {config}: {e}"))?;
+    let end = Instant::now() + MIGRATE_LIMIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("node did not migrate {config} in {} s", MIGRATE_LIMIT.as_secs()));
+            }
+        }
+    };
+    if status.success() {
         return Ok(());
     }
-    let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    eprintln!("[llm-switcher:ERROR] {error}");
+    let mut error = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut error);
+    }
+    let error = error.trim().to_owned();
+    warn!("[llm-switcher:ERROR] {error}");
     Err(error)
 }
 
-/// The answer of the worker. It keeps the worker alive until its last byte.
-struct Held {
-    body: Incoming,
-    _open: Open,
-}
-
+/// One call in progress. The worker stops some time after the last one.
 struct Open(Arc<Worker>);
+
+impl Open {
+    fn new(worker: &Arc<Worker>) -> Self {
+        worker.open.fetch_add(1, Ordering::Relaxed);
+        worker.calls.fetch_add(1, Ordering::Relaxed);
+        Self(worker.clone())
+    }
+}
 
 impl Drop for Open {
     fn drop(&mut self) {
@@ -94,28 +114,11 @@ async fn stop(running: &mut Option<Running>) {
     }
 }
 
-impl hyper::body::Body for Held {
-    type Data = Bytes;
-    type Error = std::io::Error;
-
-    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx).map_err(std::io::Error::other)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
-    }
-}
-
 impl Worker {
-    pub fn new(client: Arc<Client>, paths: &Paths, port: u16, token: &str) -> Arc<Self> {
+    pub fn new(client: Arc<Client>, paths: &Paths, program: Arc<Program>, port: u16, token: &str) -> Arc<Self> {
         let idle = std::env::var("LLM_SWITCHER_ADMIN_IDLE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(30_000);
         let (script, token, idle) = (script(paths), token.to_owned(), Duration::from_millis(idle));
-        Arc::new(Self { client, script, port, token, idle, running: Default::default(), open: AtomicUsize::new(0), calls: AtomicU64::new(0), updated: Notify::new() })
+        Arc::new(Self { client, script, program, port, token, idle, running: Default::default(), open: AtomicUsize::new(0), calls: AtomicU64::new(0), restart: Notify::new() })
     }
 
     /// The port of the worker, which starts when it does not run.
@@ -128,6 +131,8 @@ impl Worker {
         }
         let mut command = Command::new(node());
         command.arg(&self.script).arg("serve").arg("--port").arg(self.port.to_string());
+        // With these, an update can tell whether this process must start again.
+        command.env("LLM_SWITCHER_PROGRAM", &self.program.path).env("LLM_SWITCHER_PROGRAM_STAMP", &self.program.stamp);
         // The worker lives as long as this pipe, also when this process is killed.
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
         let mut child = command.spawn().map_err(|e| format!("cannot start node: {e}"))?;
@@ -139,9 +144,10 @@ impl Worker {
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
-                match this.upgrade() {
-                    Some(this) if line == r#"{"event":"updated"}"# => this.updated.notify_one(),
-                    _ => println!("{line}"),
+                match (line.as_str(), this.upgrade()) {
+                    (r#"{"event":"restart"}"#, Some(this)) => this.restart.notify_one(),
+                    (r#"{"event":"reload"}"#, Some(this)) => this.retire().await,
+                    _ => say!("{line}"),
                 }
             }
         });
@@ -149,27 +155,52 @@ impl Worker {
         Ok(port)
     }
 
-    async fn send(self: &Arc<Self>, mut request: Request<Body>) -> Result<Response<Held>, String> {
-        self.open.fetch_add(1, Ordering::Relaxed);
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        let open = Open(self.clone());
+    /// The next call starts a worker with the new code. The calls in progress get a moment to end.
+    async fn retire(&self) {
+        if let Some(old) = self.running.lock().await.take() {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(old);
+            });
+        }
+    }
+
+    async fn send(self: &Arc<Self>, mut request: Request<Body>) -> Result<Response<Body>, String> {
+        let open = Open::new(self);
         let port = self.port().await?;
         let path = request.uri().path_and_query().map_or("/", |p| p.as_str()).to_owned();
         *request.uri_mut() = format!("http://127.0.0.1:{port}{path}").parse().map_err(|_| "bad path")?;
         if let Ok(host) = HeaderValue::from_str(&format!("127.0.0.1:{port}")) {
             request.headers_mut().insert(HOST, host);
         }
-        Ok(self.client.pass(request).await?.map(|body| Held { body, _open: open }))
+        let (parts, mut answer) = self.client.pass(request).await?.into_parts();
+        let (pipe, body) = piped();
+        // It reads to the end also when the client left: a worker that stops in the middle of an update
+        // leaves half of a version on the disk.
+        tokio::spawn(async move {
+            let _open = open;
+            while let Some(frame) = answer.frame().await {
+                match frame.map(hyper::body::Frame::into_data) {
+                    Ok(Ok(data)) => drop(pipe.send(Ok(data)).await),
+                    Ok(Err(_)) => {}
+                    Err(_) => return drop(pipe.send(Err(cut())).await),
+                }
+            }
+        });
+        Ok(Response::from_parts(parts, body))
     }
 
     /// Passes one request of the admin API on.
     pub async fn call(self: &Arc<Self>, request: Request<Body>) -> Reply {
-        match self.send(request).await {
+        let this = self.clone();
+        // A task of its own, for the same reason: the client can leave before the answer starts.
+        let sent = tokio::spawn(async move { this.send(request).await }).await;
+        match sent.unwrap_or_else(|e| Err(e.to_string())) {
             Ok(mut response) => {
                 for name in ["connection", "keep-alive", "transfer-encoding"] {
                     response.headers_mut().remove(name);
                 }
-                response.map(BodyExt::boxed)
+                response
             }
             Err(error) => json_reply(502, &json!({ "error": format!("The admin process does not answer: {error}") })),
         }
@@ -185,7 +216,7 @@ impl Worker {
             if status.is_success() { js::parse(&body) } else { Err(format!("HTTP {status} {}", String::from_utf8_lossy(&body))) }
         };
         answer.await.unwrap_or_else(|error| {
-            eprintln!("[llm-switcher:ERROR] {job}: {error}");
+            warn!("[llm-switcher:ERROR] {job}: {error}");
             Value::Null
         })
     }

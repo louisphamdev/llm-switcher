@@ -7,7 +7,14 @@
 - **`switch service install` replaces a running gateway on Windows.** `schtasks /End` ends only conhost, so the old gateway kept the port and the new one exited. The install now frees the port first.
 - **`switch doctor` finds a task without the supervisor.** Run `switch service install` again to fix it.
 - **Idle compaction works on Windows from the first turns.** The background scan of 1.6.24 opens every cache record, and Windows does not rename a file over one that is open (`EPERM`). When a request met the scan, the gateway kept no record of the pause and forwarded the full history. The gateway now writes the record in place when the rename is refused.
-- **The Codex and Claude Code interceptor can run as a Rust binary.** Set `LLM_SWITCHER_BLINDFOLD_BIN` to the binary built from `rust/`, and the gateway starts it in place of `blindfold.mjs`. Under a load of 24 parallel clients it held 4 MB of memory, and the Node interceptor held 126 MB. The npm package does not hold the binary. See `docs/rust-port.md`.
+- **The gateway and the interceptor can run as one Rust process.** Build the binary from `rust/`, put it at `bin/llm-switcher`, and run `switch service install`. One process then serves ports 3456 and 3457. Node starts only for an action of the dashboard, the CLI or an MCP client, and stops 30 s after the last one. Under a load of 24 parallel clients the Rust gateway ended at 54 MB of memory and the Node gateway at 358 MB. The npm package does not hold the binary, and without it nothing changes. See `docs/rust-port.md`.
+- **Log entries carry the time as a number.** The dashboard and the MCP tools format it in the time zone of the reader.
+- **A goal check that runs out of time answers.** When the decision model did not answer within the total time, the gateway made its verdict and then took the client for gone, so the client waited without an end. It now sends the verdict, and the verdict of the native evaluator stays in it.
+- **An update moves every client to the new gateway.** A connection that waited for an answer during the handover stayed on the old process, and so did the next requests on it. The old process now closes a connection when its answer ends.
+- **An update goes on when the client that asked for it leaves.** This is for the Rust gateway. It restarts only when the release brought a new `bin/llm-switcher`, because the other files are read on each action.
+- **A tool schema whose definitions name each other no longer stops the gateway.** For a Gemini upstream the gateway writes each `$ref` out in place. Two definitions with several references to each other grew without a limit. A schema now stops at 200 levels and 20,000 nodes.
+- **A log that nobody reads no longer stops the gateway.** The process ended with `EPIPE` when the reader of its output went away.
+- **The model lists are saved on Windows while another process reads them.** The rename was refused with `EPERM`, and the list was lost for 10 minutes. The write now falls back to the file in place, as the idle compaction cache does.
 
 ## Release 1.6.24 — 2026-12-24
 

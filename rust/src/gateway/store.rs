@@ -11,6 +11,7 @@ use crate::js;
 
 pub const DEFAULT_PORT: u16 = 3456;
 
+#[derive(Clone)]
 pub struct Paths {
     /// The checkout or the npm package: ui.html, icons and the Node files of the admin API.
     pub root: PathBuf,
@@ -55,6 +56,9 @@ pub fn read_secret(file: &Path) -> Option<String> {
 /// The secret in the file, made when there is none. Only the owner can read it.
 pub fn ensure_secret(file: &Path) -> Result<String, String> {
     if let Some(secret) = read_secret(file) {
+        // A restored or copied file can be open to every user of the machine.
+        #[cfg(unix)]
+        let _ = fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o600));
         return Ok(secret);
     }
     let secret = js::random_hex(32);
@@ -93,7 +97,7 @@ type Migrate = fn(&Paths) -> Result<(), String>;
 /// config.json, read again when the file changes. A file that does not parse keeps the last good copy.
 pub struct Store {
     pub paths: Paths,
-    loaded: Mutex<Loaded>,
+    loaded: Arc<Mutex<Loaded>>,
     /// Rewrites a config of an older release. The rules are in state.mjs only.
     migrate: Migrate,
 }
@@ -127,7 +131,7 @@ fn read(file: &Path) -> Result<Value, String> {
 
 impl Store {
     pub fn new(paths: Paths, migrate: Migrate) -> Self {
-        Self { paths, loaded: Mutex::default(), migrate }
+        Self { paths, loaded: Arc::default(), migrate }
     }
 
     pub fn load(&self) -> Option<Arc<Value>> {
@@ -148,6 +152,10 @@ impl Store {
         let mut config = read(file)?;
         loaded.signature = current;
         if needs_migration(&config) {
+            if loaded.config.is_some() {
+                self.migrate_behind(config);
+                return Ok(());
+            }
             // A config that cannot be migrated still serves; every write of it is refused.
             match (self.migrate)(&self.paths) {
                 Ok(()) => {
@@ -159,6 +167,19 @@ impl Store {
         }
         loaded.config = Some(Arc::new(config));
         Ok(())
+    }
+
+    /// While Node rewrites the file, the requests go on with the last good copy. The next load reads the
+    /// result, because the file changed.
+    fn migrate_behind(&self, config: Value) {
+        let (paths, loaded, migrate) = (self.paths.clone(), self.loaded.clone(), self.migrate);
+        std::thread::spawn(move || {
+            if let Err(error) = migrate(&paths) {
+                let mut loaded = loaded.lock().unwrap();
+                loaded.error = Some(error);
+                loaded.config = Some(Arc::new(config));
+            }
+        });
     }
 
     pub fn error(&self) -> Option<String> {

@@ -26,9 +26,10 @@ async function until(check, what, ms = 15000) {
   }
 }
 
-function fixture(t) {
+// `stop` runs before the folder goes: the pids to stop are in its log.
+function fixture(t, stop = () => {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmsw-sup-'));
-  t.after(() => reapDir(dir));
+  t.after(async () => { stop(); await reapDir(dir); });
   const logFile = path.join(dir, 'proxy.log');
   const read = () => { try { return fs.readFileSync(logFile, 'utf8'); } catch { return ''; } };
   return { dir, logFile, read };
@@ -98,13 +99,12 @@ const health = (port) => new Promise((resolve) => {
 
 // A real supervise.mjs on a free port with its own data folder. `launch` starts it and returns its pid.
 async function realGateway(t, launch) {
-  const { dir, read } = fixture(t);
+  let sup = null;
+  const pids = () => [...read().matchAll(/gateway pid (\d+) started/g)].map(m => Number(m[1]));
+  const { dir, read } = fixture(t, () => { for (const pid of [sup, ...pids()]) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } });
   const port = await freePort();
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ port, active: {}, profiles: {} }));
   const env = { ...process.env, LLM_SWITCHER_HOME: dir, LLM_SWITCHER_STATE_DIR: dir, LLM_SWITCHER_CONFIG: path.join(dir, 'config.json'), CLAUDE_CONFIG_DIR: path.join(dir, 'claude'), LLM_SWITCHER_REGISTRY_URL: 'http://127.0.0.1:9/' };
-  const pids = () => [...read().matchAll(/gateway pid (\d+) started/g)].map(m => Number(m[1]));
-  let sup = null;
-  t.after(() => { for (const pid of [sup, ...pids()]) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } });
   sup = await launch([path.join(ROOT, 'supervise.mjs'), '--port', String(port)], env);
   await until(() => health(port), 'the first gateway');
   return { port, pids, sup };

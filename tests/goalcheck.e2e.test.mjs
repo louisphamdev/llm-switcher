@@ -32,6 +32,7 @@ async function fixture(t) {
   let jevScores = { complete: 0.14, evidence: 0.84, unfinished: 0.63 };
   let jevStatus = 200;
   let nativeDrops = false;
+  let jevHangs = false;
   const chatRequests = [];
 
   // Mock native upstream (Anthropic format)
@@ -91,6 +92,7 @@ async function fixture(t) {
       if (req.method === 'POST') {
         jevRequests.push({ url: req.url, headers: req.headers, body: JSON.parse(raw) });
       }
+      if (jevHangs) return;
       if (jevStatus !== 200) {
         res.statusCode = jevStatus;
         return res.end('error');
@@ -218,6 +220,7 @@ async function fixture(t) {
     setJevScores: s => { jevScores = s; },
     setJevStatus: st => { jevStatus = st; },
     setNativeDrops: v => { nativeDrops = v; },
+    setJevHangs: v => { jevHangs = v; },
     jevRequests,
     chatRequests,
     logs: () => logs
@@ -389,6 +392,17 @@ test('goalcheck e2e: a native evaluator call that throws fails closed on both up
   }
   const logs = (await (await f.sendAdmin('/api/goal-check/logs')).json()).logs;
   assert.deepEqual(logs.slice(0, 2).map(l => l.verdictType), ['Unavailable', 'Unavailable']);
+});
+
+// The answer of one half was lost when the other half used up the whole time.
+test('goalcheck e2e: a decision call that hangs does not hide the verdict of the native evaluator', async t => {
+  const f = await fixture(t);
+  const set = await f.sendAdmin('/api/goal-check', 'POST', { enabled: true, timeoutMs: 60000, totalTimeoutMs: 1500 });
+  assert.equal(set.status, 200, await set.text());
+  f.setNativeVerdict({ ok: false, reason: 'tests fail' });
+  f.setJevHangs(true);
+  const verdict = JSON.parse((await (await f.sendClaude(evaluatorRequest)).json()).content[0].text);
+  assert.deepEqual([verdict.ok, verdict.reason], [false, 'tests fail']);
 });
 
 test('goalcheck e2e: the fixtures leave no process behind', () => {

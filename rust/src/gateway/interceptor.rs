@@ -47,7 +47,7 @@ impl Gateway {
                 json!({ "ok": true })
             }
             Err(error) => {
-                eprintln!("[blindfold] {error}");
+                warn!("[blindfold] {error}");
                 json!({ "ok": false, "error": error })
             }
         }
