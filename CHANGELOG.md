@@ -6,6 +6,7 @@
 - **The Windows service keeps a log.** The output of the gateway went to a console that nobody sees. It now goes to `proxy.log` with the exit code and the run time of each gateway that ended.
 - **`switch service install` replaces a running gateway on Windows.** `schtasks /End` ends only conhost, so the old gateway kept the port and the new one exited. The install now frees the port first.
 - **`switch doctor` finds a task without the supervisor.** Run `switch service install` again to fix it.
+- **The Codex and Claude Code interceptor can run as a Rust binary.** Set `LLM_SWITCHER_BLINDFOLD_BIN` to the binary built from `rust/`, and the gateway starts it in place of `blindfold.mjs`. Under a load of 24 parallel clients it held 4 MB of memory, and the Node interceptor held 126 MB. The npm package does not hold the binary. See `docs/rust-port.md`.
 
 ## Release 1.6.24 — 2026-12-24
 
