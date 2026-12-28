@@ -9,6 +9,7 @@
 // hop of api.anthropic.com at the fake server on this machine. Production code is untouched —
 // the interceptor still asks for `api.anthropic.com` by name and still gets that name in SNI.
 
+import { BINARY, INTERCEPTOR_ARGS, INTERCEPTOR_COMMAND } from './interceptor.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -38,7 +39,6 @@ const s = await import('../state.mjs');
 const TOKEN_FILE = s.adminTokenPath;
 s.ensureAdminToken();
 
-const INTERCEPTOR = path.join(ROOT, 'blindfold', 'blindfold.mjs');
 const CERT_SCRIPT = path.join(ROOT, 'blindfold', 'make-certs.sh');
 
 // ---------- certificates ----------
@@ -128,15 +128,17 @@ async function startInterceptor({ port, gatewayPort, config, upstreamPort }) {
   fs.mkdirSync(CAPTURES, { recursive: true });
   const importArg = `--import=${pathToFileURL(REDIRECT).href}`;
   const nodeOptions = [process.env.NODE_OPTIONS, importArg].filter(Boolean).join(' ');
-  const child = spawn(process.execPath, [
-    INTERCEPTOR,
+  const child = spawn(INTERCEPTOR_COMMAND, [
+    ...INTERCEPTOR_ARGS,
     '--port', String(port),
     '--gateway-port', String(gatewayPort),
     '--config', config,
     '--token-file', TOKEN_FILE,
     '--certs', CERTS,
     '--active-tools', 'claude',
-    '--capture', CAPTURES
+    '--capture', CAPTURES,
+    // The Node build is redirected by the --import above, the binary by its own option.
+    ...(BINARY ? ['--resolve', `api.anthropic.com:443:127.0.0.1:${upstreamPort}`] : [])
   ], {
     env: {
       ...process.env,

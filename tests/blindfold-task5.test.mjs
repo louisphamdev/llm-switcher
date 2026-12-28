@@ -8,6 +8,7 @@
 // state.mjs binds its paths at import time, so this file has one state dir for everything it does
 // and every CLI child is pointed at the same one.
 
+import { INTERCEPTOR_ARGS, INTERCEPTOR_COMMAND } from './interceptor.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -29,7 +30,6 @@ delete process.env.LLM_SWITCHER_BLINDFOLD_CERTS;
 
 const s = await import('../state.mjs');
 
-const INTERCEPTOR = path.join(ROOT, 'blindfold', 'blindfold.mjs');
 const CERT_SCRIPT = path.join(ROOT, 'blindfold', 'make-certs.sh');
 const CA_PEM = path.join(TMP, 'blindfold', 'certs', 'ca.pem');
 
@@ -99,8 +99,8 @@ function fakeGateway({ delayMs = 0 } = {}) {
 }
 
 async function startInterceptor({ port, gatewayPort, config, activeTools = 'claude,codex' }) {
-  const child = spawn(process.execPath, [
-    INTERCEPTOR,
+  const child = spawn(INTERCEPTOR_COMMAND, [
+    ...INTERCEPTOR_ARGS,
     '--port', String(port),
     '--gateway-port', String(gatewayPort),
     '--config', config,

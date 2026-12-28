@@ -10,6 +10,7 @@
 // exist before the import. The test runner gives each test file its own process, so this
 // environment is this file's alone.
 
+import { INTERCEPTOR_ARGS, INTERCEPTOR_COMMAND } from './interceptor.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -32,7 +33,6 @@ delete process.env.LLM_SWITCHER_BLINDFOLD_CERTS;
 const s = await import('../state.mjs');
 const bf = await import('../blindfold/blindfold.mjs');
 
-const INTERCEPTOR = path.join(ROOT, 'blindfold', 'blindfold.mjs');
 const CERT_SCRIPT = path.join(ROOT, 'blindfold', 'make-certs.sh');
 const CA_PEM = path.join(TMP, 'blindfold', 'certs', 'ca.pem');
 
@@ -112,7 +112,7 @@ async function startInterceptor({ port, gatewayPort, config, activeTools = 'clau
   const cfgFile = path.join(TMP, `cfg-${port}.json`);
   writeConfigFile(cfgFile, config ?? { activeProfiles: { anthropic: 'a', codex: 'b' } });
   const args = [
-    INTERCEPTOR,
+    ...INTERCEPTOR_ARGS,
     '--port', String(port),
     '--gateway-port', String(gatewayPort),
     '--config', cfgFile,
@@ -121,7 +121,7 @@ async function startInterceptor({ port, gatewayPort, config, activeTools = 'clau
     '--active-tools', activeTools
   ];
   if (capture) args.push('--capture', capture);
-  const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(INTERCEPTOR_COMMAND, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   const output = [];
   child.stdout.on('data', (d) => output.push(String(d)));
   child.stderr.on('data', (d) => output.push(String(d)));

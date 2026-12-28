@@ -1,6 +1,7 @@
 // Wire tests for blindfold.mjs: a real interceptor process, a real TLS session through CONNECT,
 // and a fake gateway. They cover the capture path and the local-destination guard (audit F03,
 // F15, F16).
+import { INTERCEPTOR_ARGS, INTERCEPTOR_COMMAND } from './interceptor.mjs';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -51,7 +52,7 @@ function startGateway() {
 
 async function startInterceptor() {
   const port = await freePort();
-  const child = spawn(process.execPath, [path.join(ROOT, 'blindfold', 'blindfold.mjs'),
+  const child = spawn(INTERCEPTOR_COMMAND, [...INTERCEPTOR_ARGS,
     '--port', String(port), '--gateway-port', String(gatewayPort), '--certs', certDir,
     '--capture', captureDir, '--token-file', path.join(dir, 'admin.token'),
     // Since R3 only the paths of an active tool reach the gateway; everything else passes through.
