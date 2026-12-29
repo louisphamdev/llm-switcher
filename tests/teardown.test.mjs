@@ -16,7 +16,8 @@ import { runsRust } from './gateway-process.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const url = (f) => JSON.stringify(pathToFileURL(path.join(HERE, f)).href);
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-const skip = process.platform === 'win32' ? 'lists processes with ps' : skipReason();
+const skip = skipReason();
+const skipSignal = process.platform === 'win32' ? 'a stop on Windows runs no signal handler' : skip;
 
 // Starts the fixture and a browser, then moves the interceptor to a new port so the gateway starts
 // a real one. `awaitStart` false: the script does not wait for the gateway to record it.
@@ -71,7 +72,7 @@ test('stop() and close() remove an interceptor the gateway had not recorded yet,
   assert.deepEqual(r.files, [], 'no temp dir is left');
 });
 
-test('a test process stopped by SIGTERM still stops its gateway, interceptor and browser', { skip, timeout: 90000 }, async (t) => {
+test('a test process stopped by SIGTERM still stops its gateway, interceptor and browser', { skip: skipSignal, timeout: 90000 }, async (t) => {
   const r = await inPrivateTmp(t, `${PRELUDE(true)}
     console.log('READY');
     setInterval(() => {}, 1000);

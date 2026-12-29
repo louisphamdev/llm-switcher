@@ -7,6 +7,9 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// PowerShell has no bash on its PATH, but Git for Windows ships one.
+const GIT_BASH = 'C:\\Program Files\\Git\\bin\\bash.exe';
+const BASH = process.platform === 'win32' && fs.existsSync(GIT_BASH) ? GIT_BASH : 'bash';
 const HAS_OPENSSL = process.platform !== 'win32' && fs.existsSync('/usr/bin/openssl');
 
 // LibreSSL names the -CAcreateserial file after the CA path cut at its first dot, so a
@@ -16,7 +19,7 @@ test('make-certs.sh builds the certificates under a path that contains a dot', {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmswcerts'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const out = path.join(dir, 'first.last', 'certs');
-  execFileSync('bash', [path.join(ROOT, 'blindfold', 'make-certs.sh'), out], { stdio: 'pipe' });
+  execFileSync(BASH, [path.join(ROOT, 'blindfold', 'make-certs.sh'), out], { stdio: 'pipe' });
   for (const f of ['ca.pem', 'ca.key', 'leaf.pem', 'leaf.key']) assert.ok(fs.existsSync(path.join(out, f)), `${f} is missing`);
   assert.deepEqual(fs.readdirSync(dir), ['first.last'], 'no serial file outside the output directory');
 });
@@ -29,7 +32,7 @@ test('make-certs.sh writes to a Windows path given as its only argument', { skip
   const out = path.join(dir, 'certs');
   // Where the script falls back to: a decoy, so a failing run never touches the real certificates.
   const decoy = path.join(dir, 'decoy');
-  execFileSync('bash', [path.join(ROOT, 'blindfold', 'make-certs.sh'), out], { stdio: 'pipe', env: { ...process.env, LLM_SWITCHER_BLINDFOLD_CERTS: decoy } });
+  execFileSync(BASH, [path.join(ROOT, 'blindfold', 'make-certs.sh'), out], { stdio: 'pipe', env: { ...process.env, LLM_SWITCHER_BLINDFOLD_CERTS: decoy } });
   assert.match(out, /^[A-Za-z]:\\/, 'the argument is a native Windows path');
   for (const f of ['ca.pem', 'ca.key', 'leaf.pem', 'leaf.key']) assert.ok(fs.existsSync(path.join(out, f)), `${f} is missing in ${out}`);
   assert.equal(fs.existsSync(decoy), false, 'nothing is written to the default directory');

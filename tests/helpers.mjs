@@ -4,12 +4,16 @@ import { spawnSync } from 'node:child_process';
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
+const LIST_WINDOWS = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }";
+
 // The pids of every process whose command line names `dir`, this one excluded. A gateway records
 // its detached interceptor only once it answers, so a teardown that trusts the record misses one
-// still starting. POSIX only: on Windows it returns [].
+// still starting.
 export function pidsNaming(dir) {
-  if (process.platform === 'win32' || !dir) return [];
-  const r = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
+  if (!dir) return [];
+  const r = process.platform === 'win32'
+    ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', LIST_WINDOWS], { encoding: 'utf8', windowsHide: true, maxBuffer: 64 << 20 })
+    : spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
   if (r.status !== 0) return [];
   return r.stdout.split('\n')
     .map(line => line.trim().match(/^(\d+)\s+(.*)$/))

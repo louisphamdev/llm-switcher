@@ -40,7 +40,7 @@ export async function launchBrowser() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lsw-chromium-'));
   const args = [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${dir}`,
-    '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu',
+    '--no-first-run', '--disable-component-update', '--no-default-browser-check', '--disable-extensions', '--disable-gpu',
     '--disable-background-networking', '--window-size=1280,900',
     // macOS: no keychain prompt, which would block a headless run with no one to answer it.
     '--use-mock-keychain', '--password-store=basic',

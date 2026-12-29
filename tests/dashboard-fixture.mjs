@@ -48,7 +48,7 @@ export async function startDashboardFixture() {
   const cancelExitReap = onAbnormalExit(() => reapDirSync(dir, [proxy?.pid, interceptor?.pid]));
   const received = [];
   // 'ok' answers like a healthy provider; 'deny' answers 401; 'down' answers 503.
-  const upstream = { mode: 'ok', received, models: ['up-alpha', 'up-beta', 'up-gamma'], latest: '99.0.0' };
+  const upstream = { mode: 'ok', received, models: ['up-alpha', 'up-beta', 'up-gamma'], latest: '99.0.0', answer: 'Final answer' };
 
   const upstreamServer = http.createServer((req, res) => {
     let body = '';
@@ -62,8 +62,10 @@ export async function startDashboardFixture() {
       if (req.url.endsWith('/models')) {
         return json(200, { data: upstream.models.map(id => ({ id, context_length: id === 'up-alpha' ? 200000 : 1000000 })) });
       }
+      // The decision service of the goal check.
+      if (req.url.endsWith('/systemone')) return json(200, { answers: { complete: { noul: 0.97 }, evidence: { noul: 0.95 }, unfinished: { noul: 0.03 } } });
       if (req.url.includes('/chat/completions')) {
-        return json(200, { id: 'c1', object: 'chat.completion', model: 'up', choices: [{ index: 0, message: { role: 'assistant', content: 'Final answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } });
+        return json(200, { id: 'c1', object: 'chat.completion', model: 'up', choices: [{ index: 0, message: { role: 'assistant', content: upstream.answer }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } });
       }
       return json(404, { error: 'not found' });
     });
@@ -177,6 +179,23 @@ export async function startDashboardFixture() {
       headers: { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01' },
       body: JSON.stringify({ model: 'claude-opus-4-6', max_tokens: 64, messages: [{ role: 'user', content: 'hello from the test' }] })
     }).then(async r => ({ status: r.status, text: await r.text() })),
+    // The question that Claude Code asks for a stop condition; the provider says that it is met.
+    evaluator: async (condition) => {
+      upstream.answer = '{"ok":true,"reason":"done"}';
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01' },
+          body: JSON.stringify({
+            model: 'claude-haiku-4-5', max_tokens: 64, system: 'You are evaluating a stop-condition hook in Claude Code.',
+            messages: [{ role: 'user', content: 'run the tests' }, { role: 'assistant', content: 'All 12 tests pass.' }, { role: 'user', content: `Based on the conversation, has the following stopping condition been satisfied?\n\nCondition: ${condition}` }]
+          })
+        });
+        return { status: r.status, text: await r.text() };
+      } finally {
+        upstream.answer = 'Final answer';
+      }
+    },
     stop
   };
 }

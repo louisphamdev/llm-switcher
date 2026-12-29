@@ -234,7 +234,7 @@ test('the half tap copies bytes and gives up the whole side past the cap', () =>
 
 // ---------------------------------------------------------------- e2e with a spawned gateway
 
-let upstream, upstreamPort, intact, intactPort, closedPort, tmpDir;
+let upstream, upstreamPort, intact, intactPort, deadServer, closedPort, tmpDir;
 const received = [];       // upstream requests
 const halves = [];         // half uploads intact saw
 const intactState = { hangHalf: false, policy: { models: {}, default: 1 } };
@@ -366,13 +366,17 @@ before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-switcher-contract-'));
   await startUpstream();
   await startIntact();
-  closedPort = await freePort();
+  // Held for the whole run, and it cuts every connection. A released port can go to a server of another test file.
+  deadServer = net.createServer(socket => socket.destroy());
+  await new Promise(r => deadServer.listen(0, '127.0.0.1', r));
+  closedPort = deadServer.address().port;
   await startProxy('off', null);
   await startProxy('on', { url: `http://127.0.0.1:${intactPort}`, apiKey: 'sk-lab', enabled: true });
   await startProxy('down', { url: `http://127.0.0.1:${closedPort}`, apiKey: 'sk-lab', enabled: true });
 });
 
 after(() => {
+  deadServer?.close();
   for (const [name, p] of Object.entries(proxies)) {
     try {
       const bfState = JSON.parse(fs.readFileSync(path.join(tmpDir, name, 'blindfold.json'), 'utf8'));

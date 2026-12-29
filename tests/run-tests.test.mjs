@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileCacheIsNew, removeQuietly, isMainModule } from '../scripts/run-tests.mjs';
 
 const tmpDirs = [];
@@ -40,10 +40,15 @@ test('a failed cleanup never throws, so the exit status of the tests stays', () 
 // node resolves a symlinked script to its real path, so the guard must compare real paths or the tests never run.
 test('the main-module guard sees the script through a symlink, and a false guard only returns false', () => {
   const script = fileURLToPath(new URL('../scripts/run-tests.mjs', import.meta.url));
-  const link = path.join(tmpDir(), 'run-tests-link.mjs');
-  fs.symlinkSync(script, link);
   assert.equal(isMainModule(script), true);
-  assert.equal(isMainModule(link), true, 'an absolute symlinked path is the script');
+  // Windows lets every account make a junction, but not a file symlink. The target is a copy, so no cleanup can reach the repository.
+  const real = path.join(tmpDir(), 'real.mjs');
+  fs.copyFileSync(script, real);
+  const linkDir = path.join(tmpDir(), 'link');
+  fs.symlinkSync(path.dirname(real), linkDir, 'junction');
+  const link = path.join(linkDir, 'real.mjs');
+  assert.notEqual(path.resolve(link), real);
+  assert.equal(isMainModule(link, pathToFileURL(real)), true, 'an absolute symlinked path is the script');
   assert.equal(isMainModule(fileURLToPath(import.meta.url)), false, 'another file is not');
   assert.equal(isMainModule(path.join(tmpDir(), 'missing.mjs')), false, 'a path that does not exist is not');
   assert.equal(isMainModule(undefined), false);

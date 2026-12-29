@@ -13,6 +13,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { assertValidAnthropicEvents } from './helpers.mjs';
 import { spawnGateway } from './gateway-process.mjs';
+import { buildCerts } from '../blindfold/certs.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -132,7 +133,7 @@ before(async () => {
   blindfoldPort = await freePort();
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmsw-sim-'));
   // Blindfold mode needs a CA. Without its own directory the gateway reads the certificates of the checkout.
-  execFileSync('bash', [path.join(ROOT, 'blindfold', 'make-certs.sh'), path.join(tmpDir, 'certs')], { stdio: 'ignore' });
+  buildCerts(path.join(tmpDir, 'certs'), ['api.anthropic.com', 'api.openai.com', 'chatgpt.com']);
 
   const base = `http://127.0.0.1:${upstreamPort}`;
   const models = { opus: 'up-opus', sonnet: 'up-sonnet', haiku: 'up-haiku', fable: 'up-fable' };

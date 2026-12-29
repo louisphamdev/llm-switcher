@@ -596,6 +596,8 @@ describe('dashboard, driven in a real browser', { skip: skipReason() }, () => {
     it('opens each page from the sidebar and follows the back button', async () => {
       for (const [nav, id, title] of [
         ['compact', 'view-compact', 'Idle Compaction'],
+        ['goal-check', 'view-goal-check', 'Goal Check'],
+        ['docs', 'view-docs', 'Documentation & User Guide'],
         ['models', 'view-models', 'Dynamic Model Catalog'],
         ['logs', 'view-logs', 'Request Inspector'],
         ['doctor', 'view-doctor', 'System Health & Doctor'],
@@ -697,6 +699,142 @@ describe('dashboard, driven in a real browser', { skip: skipReason() }, () => {
       await fx.messages();
       await new Promise(r => setTimeout(r, 3600));
       assert.equal(await page.count('#inspector-logs-container .log-item'), 1, 'the list moved while auto-refresh was off');
+    });
+  });
+
+  // ---- idle compaction and goal check ----
+
+  describe('the Idle Compaction page', () => {
+    const saved = () => fx.config().idleCompact;
+    const openPage = async (on = true) => {
+      const cfg = fx.baseline();
+      if (on) cfg.idleCompact = { enabled: true };
+      fx.writeConfig(cfg);
+      await open('#/compact');
+      await page.waitFor(`document.getElementById('badge-idle-compact').textContent === '${on ? 'ACTIVE' : 'OFF'}'`, 'the state of the page');
+      await page.idle();
+    };
+    // The change event of a field comes when the person leaves it.
+    const enter = (id, text) => act(async () => { await page.type(id, text); await page.key('Tab'); });
+
+    it('turns on and off with the switch, and shows it in the sidebar', async () => {
+      await openPage(false);
+      assert.equal(await page.visible('#idle-compact-config-section'), false);
+      await act(() => page.click('label.switch:has(#idle-compact-enabled)'));
+      assert.equal(saved().enabled, true);
+      assert.equal(await page.text('#badge-idle-compact'), 'ACTIVE');
+      assert.equal(await page.text('#ct-compact'), 'ON');
+      assert.equal(await page.visible('#idle-compact-config-section'), true);
+      await act(() => page.click('label.switch:has(#idle-compact-enabled)'));
+      assert.equal(saved().enabled, false);
+      assert.equal(await page.text('#badge-idle-compact'), 'OFF');
+      expectQuiet('idle compaction switch');
+    });
+
+    it('saves each field and shows the same values after a reload', async () => {
+      await openPage();
+      for (const [id, text] of [['minutes', '30'], ['kb', '128'], ['keep', '9'], ['user-chars', '4000'], ['summary-chars', '30000'], ['lookback', '48']]) await enter(`#idle-compact-${id}`, text);
+      await act(() => page.click('label.switch:has(#idle-compact-codex)'));
+      assert.deepEqual(saved(), { enabled: true, codex: true, model: '', idleMinutes: 30, minBytes: 131072, keepRecent: 9, userChars: 4000, summaryMaxChars: 30000, sessionLookbackHours: 48 });
+      await page.reload();
+      await page.waitFor(`document.getElementById('idle-compact-minutes').value === '30'`, 'the saved values');
+      assert.equal(await page.value('#idle-compact-kb'), '128');
+      assert.equal(await page.text('#stat-compact-pause'), '30 min');
+      assert.equal(await page.text('#stat-compact-lookback'), '48 hrs');
+      expectQuiet('idle compaction fields');
+    });
+
+    it('refuses a value out of range and keeps the file as it was', async () => {
+      await openPage();
+      await enter('#idle-compact-minutes', '5000');
+      assert.match(await page.text('#idle-compact-status'), /Not saved/);
+      assert.deepEqual(saved(), { enabled: true });
+    });
+
+    it('lists the models of the provider and saves the one that is picked', async () => {
+      await openPage();
+      await page.waitFor(`/^3 models loaded/.test(document.getElementById('idle-compact-models-status').textContent)`, 'the models of the provider');
+      await page.click('#combo-compact-model .combo-toggle');
+      await page.waitFor(`document.querySelectorAll('#idle-compact-model-list .combo-opt').length === 4`, 'the list: no model, and three models');
+      await act(() => page.click('#idle-compact-model-list .combo-opt[data-i="2"]'));
+      assert.equal(saved().model, 'up-beta');
+      assert.equal(await page.value('#idle-compact-model'), 'up-beta');
+      expectQuiet('idle compaction model');
+    });
+  });
+
+  describe('the Goal Check page', () => {
+    const saved = () => fx.config().goalCheck;
+    const openPage = async (goalCheck) => {
+      fx.writeConfig({ ...fx.baseline(), ...(goalCheck ? { goalCheck } : {}) });
+      await open('#/goal-check');
+      await page.waitFor(`document.getElementById('badge-goal-check').textContent === '${goalCheck?.enabled ? 'ACTIVE' : 'OFF'}'`, 'the state of the page');
+      await page.idle();
+    };
+    const on = () => ({ enabled: true, baseURL: `${fx.upstreamBase}/chat/v1`, apiKey: 'sk-secret-jev', model: 'typesafe/jev-latest' });
+    const save = () => act(() => page.click('#btn-save-goal-check'));
+
+    it('turns on and off with the switch', async () => {
+      await openPage();
+      await act(() => page.click('label.switch:has(#goal-check-enabled)'));
+      assert.equal(saved().enabled, true);
+      assert.equal(await page.text('#badge-goal-check'), 'ACTIVE');
+      assert.equal(await page.text('#ct-goal-check'), 'ON');
+      await act(() => page.click('label.switch:has(#goal-check-enabled)'));
+      assert.equal(saved().enabled, false);
+      assert.equal(await page.visible('#goal-check-config-section'), false);
+      expectQuiet('goal check switch');
+    });
+
+    it('saves the fields and never puts the stored key on the page', async () => {
+      await openPage(on());
+      assert.equal(await page.value('#goal-check-api-key'), MASKED);
+      await page.select('#goal-check-source-profile', 'intact-claude');
+      for (const [id, text] of [['complete-min', '0.8'], ['evidence-min', '0.7'], ['unfinished-max', '0.2'], ['timeout', '5000'], ['total-timeout', '20000'], ['max-chars', '40500']]) await page.type(`#goal-check-${id}`, text);
+      await save();
+      assert.deepEqual(saved(), { ...on(), backend: 'jev', sourceProfile: 'intact-claude', decisionEndpoint: '', completeMin: 0.8, evidenceMin: 0.7, unfinishedMax: 0.2, timeoutMs: 5000, totalTimeoutMs: 20000, maxStateChars: 40500 });
+      assert.equal(await page.text('#stat-goal-check-thresholds'), '80 / 70 / 20%');
+      assert.equal(await page.evaluate(`document.documentElement.outerHTML.includes('sk-secret-jev')`), false);
+      expectQuiet('goal check fields');
+    });
+
+    it('replaces the stored key when a new one is typed', async () => {
+      await openPage(on());
+      await page.type('#goal-check-api-key', 'sk-new-jev');
+      await save();
+      assert.equal(saved().apiKey, 'sk-new-jev');
+    });
+
+    it('says why a value is refused and keeps the file as it was', async () => {
+      await openPage(on());
+      await page.type('#goal-check-complete-min', '7');
+      await save();
+      assert.match(await page.text('#goal-check-status-msg'), /Not saved: completeMin must be a number from 0 to 1/);
+      assert.deepEqual(saved(), on());
+      expectQuiet('goal check refusal', { allowStatus: [400] });
+    });
+
+    it('tests the connection with the stored key and shows the scores', async () => {
+      await openPage(on());
+      fx.upstream.received.length = 0;
+      await act(() => page.click('#btn-test-goal-check'));
+      assert.match(await page.text('#goal-check-probe-badge'), /Connected .*complete:0\.97 · ev:0\.95 · unf:0\.03/);
+      assert.equal(fx.upstream.received.find(r => r.url.endsWith('/systemone'))?.headers.authorization, 'Bearer sk-secret-jev');
+      fx.upstream.mode = 'deny';
+      await act(() => page.click('#btn-test-goal-check'));
+      assert.match(await page.text('#goal-check-probe-badge'), /✕/);
+    });
+
+    it('shows the verdict of a stop condition that Claude Code asked for', async () => {
+      await openPage(on());
+      const answer = await fx.evaluator('all tests pass');
+      assert.equal(answer.status, 200, answer.text);
+      await act(() => page.clickText('#view-goal-check button', 'Refresh'));
+      const row = await page.text('#goal-check-logs-container');
+      assert.match(row, /Allowed/);
+      assert.match(row, /all tests pass/);
+      assert.match(row, /Complete: 0\.97 · Evidence: 0\.95 · Unfinished: 0\.03/);
+      expectQuiet('goal check verdicts');
     });
   });
 

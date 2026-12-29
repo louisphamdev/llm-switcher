@@ -304,11 +304,10 @@ test('parseable corruption and a symlinked cache directory cannot replace histor
   const file = path.join(dir, 'idle-compact', `${key}.json`);
   fs.writeFileSync(file, JSON.stringify({ ...record, replacement: [{ role: 'user', content: 'CORRUPT' }] }));
   assert.equal(cache.visit(key, body.messages, p).history, null);
-  if (process.platform === 'win32') return;
   fs.rmSync(path.join(dir, 'idle-compact'), { recursive: true });
   const outside = path.join(dir, 'outside'); fs.mkdirSync(outside);
   const external = path.join(outside, `${key}.json`); fs.writeFileSync(external, JSON.stringify(record));
-  fs.symlinkSync(outside, path.join(dir, 'idle-compact'), 'dir');
+  fs.symlinkSync(outside, path.join(dir, 'idle-compact'), 'junction');
   const before = fs.readFileSync(external);
   assert.equal(cache.visit(key, body.messages, p).history, null);
   assert.deepEqual(fs.readFileSync(external), before);
