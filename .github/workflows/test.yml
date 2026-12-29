@@ -32,8 +32,15 @@ jobs:
 
   # The Rust build must give the same results as the Node build. See docs/rust-port.md.
   rust:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    name: Rust on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      BUILT: ${{ github.workspace }}/rust/target/debug/llm-switcher${{ matrix.os == 'windows-latest' && '.exe' || '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -45,8 +52,8 @@ jobs:
           path: |
             ~/.cargo/registry
             rust/target
-          key: rust-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: rust-${{ hashFiles('rust/Cargo.lock') }}-
+          key: rust-${{ matrix.os }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: rust-${{ matrix.os }}-${{ hashFiles('rust/Cargo.lock') }}-
       - run: cargo clippy --all-targets --locked -- -D warnings
         working-directory: rust
       - run: cargo test --locked && cargo build --locked --bins --examples
@@ -54,8 +61,8 @@ jobs:
       - run: node --test tests/rust-parity.test.mjs tests/rust-formats.test.mjs
       - run: node --test tests/blindfold*.test.mjs
         env:
-          LLM_SWITCHER_BLINDFOLD_BIN: ${{ github.workspace }}/rust/target/debug/llm-switcher
+          LLM_SWITCHER_BLINDFOLD_BIN: ${{ env.BUILT }}
       # The suite of the other job, with the Rust gateway in place of proxy.mjs.
       - run: npm test
         env:
-          LLM_SWITCHER_GATEWAY_BIN: ${{ github.workspace }}/rust/target/debug/llm-switcher
+          LLM_SWITCHER_GATEWAY_BIN: ${{ env.BUILT }}
