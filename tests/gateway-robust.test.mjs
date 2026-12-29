@@ -176,10 +176,20 @@ test('a config of an older release that appears while the gateway runs does not 
   assert.equal((await f.ask({})).status, 200);
 });
 
-// A proxy that sends every CONNECT to one local port and records what it was asked for.
+// A proxy that sends every request to one local port and records what it was asked for. For an http://
+// upstream, Node 22 and 24 and the Rust gateway open a tunnel with CONNECT, and Node 26 sends the whole URL.
 async function connectProxy(t, port) {
   const asked = [];
-  const proxy = http.createServer((req, res) => { asked.push(`plain ${req.url}`); res.writeHead(500).end(); });
+  const proxy = http.createServer((req, res) => {
+    if (!req.url.startsWith('http://')) { asked.push(`plain ${req.url}`); res.writeHead(500).end(); return; }
+    const target = new URL(req.url);
+    const { 'proxy-authorization': auth, 'proxy-connection': _, ...headers } = req.headers;
+    asked.push(`${target.hostname}:${target.port || 80} ${auth}`);
+    const up = http.request({ host: '127.0.0.1', port: port(), method: req.method, path: target.pathname + target.search, headers, agent: false }, (ur) => { res.writeHead(ur.statusCode, ur.headers); ur.pipe(res); });
+    up.on('error', () => { if (res.headersSent) res.destroy(); else res.writeHead(502).end(); });
+    res.on('close', () => up.destroy());
+    req.pipe(up);
+  });
   proxy.on('connect', (req, client, head) => {
     asked.push(`${req.url} ${req.headers['proxy-authorization']}`);
     const up = net.connect(port(), '127.0.0.1', () => { client.write('HTTP/1.1 200 Connection Established\r\n\r\n'); if (head.length) up.write(head); up.pipe(client).pipe(up); });
