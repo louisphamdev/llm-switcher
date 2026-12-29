@@ -1,6 +1,6 @@
 # Changelog — LLM Switcher
 
-## Unreleased
+## Release 1.7.0 — 2026-12-29
 
 - **The Windows service starts the gateway again when it dies.** The task had no equivalent of `KeepAlive` or `Restart=always`, so a dead gateway stayed down until the next logon and every client got `502 gateway unreachable: connect ECONNREFUSED`. Task Scheduler could not help, because `conhost --headless` exits with 0 whatever its child did. The task now runs `supervise.mjs`, which starts the gateway again after 1 s, or up to 10 s when it keeps dying. After a kill of the gateway the port answered again in 1.5 s.
 - **The Windows service keeps a log.** The output of the gateway went to a console that nobody sees. It now goes to `proxy.log` with the exit code and the run time of each gateway that ended.
