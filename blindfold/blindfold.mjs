@@ -37,7 +37,7 @@ import dns from 'node:dns/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url'
 // Pure: reads no file, migrates nothing. The interceptor imports it to re-derive the active tool
 // set from config.json on every control request instead of trusting what it was spawned with.
-import { deriveActiveTools } from '../state.mjs';
+import { deriveActiveTools, localAgent } from '../state.mjs';
 import { createFrameReader, negotiatesDeflate } from './wsframe.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -307,6 +307,13 @@ export function gatewayHeaders(headers, { host = GATEWAY_HOST, port = GATEWAY_PO
   return out;
 }
 
+// These two describe one connection. A copied `close` ends a connection that the agent keeps for the
+// next request, and that request is then answered with 400.
+function endToEnd(headers) {
+  const { connection, 'keep-alive': keepAlive, ...rest } = headers;
+  return rest;
+}
+
 // A relay holds two connections. When one side fails or leaves early, end the other:
 // otherwise the client waits forever, or the upstream keeps streaming (and spending).
 function bindExchange(res, upstream) {
@@ -365,13 +372,14 @@ export function relayToGateway(req, res, { host = GATEWAY_HOST, port = GATEWAY_P
   const record = recordExchange(req);
 
   const upstream = http.request({
+    agent: localAgent,
     host,
     port,
     method: req.method,
     path: gatewayPath || toGatewayPath(req.url),
-    headers: gatewayHeaders(req.headers, { host, port })
+    headers: endToEnd(gatewayHeaders(req.headers, { host, port }))
   }, (upRes) => {
-    res.writeHead(upRes.statusCode, upRes.headers);
+    res.writeHead(upRes.statusCode, endToEnd(upRes.headers));
     if (record) record(upRes);
     upRes.pipe(res);
   });
@@ -404,9 +412,9 @@ function passThroughRequest(req, res) {
     port: 443,
     method: req.method,
     path: req.url,
-    headers: { ...req.headers, host: connectHost }
+    headers: { ...endToEnd(req.headers), host: connectHost }
   }, (upRes) => {
-    res.writeHead(upRes.statusCode, upRes.headers);
+    res.writeHead(upRes.statusCode, endToEnd(upRes.headers));
     if (record) record(upRes);
     upRes.pipe(res);
   });

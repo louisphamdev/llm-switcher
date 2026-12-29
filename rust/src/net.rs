@@ -22,12 +22,14 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::js;
+use crate::proxy::{self, Proxy};
 
 /// Serves one connection until it ends. When `leaving` turns true, the request in progress is the last one,
 /// and an idle connection closes at once.
@@ -54,6 +56,8 @@ pub fn full(bytes: impl Into<Bytes>) -> Body {
     Full::new(bytes.into()).map_err(|never| match never {}).boxed()
 }
 
+/// The limit of Node, which hyper would set to 100.
+pub const MAX_HEADERS: usize = 2000;
 /// The head start of an address before the next one is tried too: a dead IPv6 route must not delay IPv4.
 const HEAD_START: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -116,12 +120,58 @@ pub fn client_tls() -> Result<TlsConnector, String> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
+pub fn percent_decode(text: &str) -> String {
+    let (bytes, mut out, mut i) = (text.as_bytes(), Vec::with_capacity(text.len()), 0);
+    while i < bytes.len() {
+        let hex = bytes.get(i + 1..i + 3).filter(|_| bytes[i] == b'%').and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(bytes[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
+/// A connection to a host: direct, or through a proxy.
+pub type Wire = Box<dyn Io>;
+
+async fn shake<S: Io>(tls: &TlsConnector, host: &str, stream: S, limit: Duration) -> std::io::Result<TlsStream<S>> {
+    let name = ServerName::try_from(host.to_owned()).map_err(Error::other)?;
+    let shaken = tokio::time::timeout(limit, tls.connect(name, stream)).await;
+    shaken.map_err(|_| Error::new(ErrorKind::TimedOut, "TLS handshake timed out"))?
+}
+
+async fn direct(host: &str, port: u16, limit: Duration) -> std::io::Result<TcpStream> {
+    let found = tokio::net::lookup_host((host, port)).await;
+    let addresses: Vec<SocketAddr> = found.map_err(|e| Error::new(e.kind(), format!("getaddrinfo {host}: {e}")))?.collect();
+    connect_any(&addresses, limit).await
+}
+
+/// Opens the way to a host and stops before its TLS. `limit` holds for each step.
+async fn wire(proxy: Option<&Proxy>, tls: &TlsConnector, secure: bool, host: &str, port: u16, limit: Duration) -> std::io::Result<Wire> {
+    let Some(via) = proxy.and_then(|p| p.route(secure, host, port)) else { return Ok(Box::new(direct(host, port, limit).await?)) };
+    let name = via.host_str().unwrap_or("").trim_matches(['[', ']']);
+    let stream = direct(name, via.port_or_known_default().unwrap_or(80), limit).await?;
+    let mut stream: Wire = if via.scheme() == "https" { Box::new(shake(tls, name, stream, limit).await?) } else { Box::new(stream) };
+    let asked = tokio::time::timeout(limit, proxy::tunnel(&mut stream, via, host, port)).await;
+    asked.map_err(|_| Error::new(ErrorKind::TimedOut, "the proxy did not answer"))??;
+    Ok(stream)
+}
+
+/// The TLS connection to a host, through the proxy when the environment asks for one.
+pub async fn secure(proxy: Option<&Proxy>, tls: &TlsConnector, host: &str, port: u16, limit: Duration) -> std::io::Result<TlsStream<Wire>> {
+    shake(tls, host, wire(proxy, tls, true, host, port, limit).await?, limit).await
+}
+
 #[derive(Clone)]
-struct Connector(TlsConnector);
+struct Connector {
+    tls: TlsConnector,
+    proxy: Option<Arc<Proxy>>,
+}
 
 enum Upstream {
-    Plain(TokioIo<TcpStream>),
-    Tls(Box<TokioIo<TlsStream<TcpStream>>>),
+    Plain(TokioIo<Wire>),
+    Tls(Box<TokioIo<TlsStream<Wire>>>),
 }
 
 impl tower_service::Service<Uri> for Connector {
@@ -134,20 +184,15 @@ impl tower_service::Service<Uri> for Connector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let tls = self.0.clone();
+        let Self { tls, proxy } = self.clone();
         Box::pin(async move {
-            let secure = uri.scheme_str() == Some("https");
-            let host = uri.host().unwrap_or("").trim_matches(['[', ']']).to_owned();
-            let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-            let found = tokio::net::lookup_host((host.as_str(), port)).await;
-            let addresses: Vec<SocketAddr> = found.map_err(|e| Error::new(e.kind(), format!("getaddrinfo {host}: {e}")))?.collect();
-            let stream = connect_any(&addresses, CONNECT_TIMEOUT).await?;
-            if !secure {
-                return Ok(Upstream::Plain(TokioIo::new(stream)));
+            let host = uri.host().unwrap_or("").trim_matches(['[', ']']);
+            let proxy = proxy.as_deref();
+            if uri.scheme_str() == Some("https") {
+                let stream = secure(proxy, &tls, host, uri.port_u16().unwrap_or(443), CONNECT_TIMEOUT).await?;
+                return Ok(Upstream::Tls(Box::new(TokioIo::new(stream))));
             }
-            let name = ServerName::try_from(host).map_err(Error::other)?;
-            let shaken = tokio::time::timeout(CONNECT_TIMEOUT, tls.connect(name, stream)).await;
-            Ok(Upstream::Tls(Box::new(TokioIo::new(shaken.map_err(|_| Error::new(ErrorKind::TimedOut, "TLS handshake timed out"))??))))
+            Ok(Upstream::Plain(TokioIo::new(wire(proxy, &tls, false, host, uri.port_u16().unwrap_or(80), CONNECT_TIMEOUT).await?)))
         })
     }
 }
@@ -196,6 +241,11 @@ pub fn reason(err: &dyn std::error::Error) -> String {
     err.to_string()
 }
 
+/// No request here asks for another protocol, so a 101 must not reach the client as an answer.
+fn plain(response: Response<Incoming>) -> Result<Response<Incoming>, String> {
+    if response.status().is_informational() { Err(format!("the upstream answered HTTP {}", response.status().as_u16())) } else { Ok(response) }
+}
+
 pub struct Client {
     http: legacy::Client<Connector, Body>,
     /// The setting for event streams.
@@ -207,8 +257,8 @@ impl Client {
         let http = legacy::Client::builder(TokioExecutor::new())
             .pool_idle_timeout(POOL_IDLE)
             .pool_timer(TokioTimer::new())
-            .http1_max_headers(200)
-            .build(Connector(client_tls()?));
+            .http1_max_headers(MAX_HEADERS)
+            .build(Connector { tls: client_tls()?, proxy: Proxy::from_env()?.map(Arc::new) });
         let idle = crate::sse::idle_ms(std::env::var("LLM_SWITCHER_UPSTREAM_IDLE_MS").ok().as_deref());
         Ok(Self { http, idle: Duration::from_millis(idle) })
     }
@@ -224,7 +274,7 @@ impl Client {
             let mut request = Request::builder().method(method.clone()).uri(target.as_str()).body(full(body.clone())).map_err(|e| e.to_string())?;
             *request.headers_mut() = headers.clone();
             let sent = tokio::time::timeout(HEADERS_TIMEOUT, self.http.request(request)).await;
-            let response = sent.map_err(|_| "the upstream sent no headers for 300s".to_owned())?.map_err(|e| reason(&e))?;
+            let response = plain(sent.map_err(|_| "the upstream sent no headers for 300s".to_owned())?.map_err(|e| reason(&e))?)?;
             let (parts, body) = response.into_parts();
             let next = parts.headers.get(LOCATION).and_then(|l| l.to_str().ok()).and_then(|l| target.join(l).ok());
             if let (307 | 308, Some(next)) = (parts.status.as_u16(), next) {
@@ -245,7 +295,7 @@ impl Client {
 
     /// Sends a request as it is, and gives the answer as it comes: nothing is added, followed or decoded.
     pub async fn pass(&self, request: Request<Body>) -> Result<Response<Incoming>, String> {
-        self.http.request(request).await.map_err(|e| reason(&e))
+        self.http.request(request).await.map_err(|e| reason(&e)).and_then(plain)
     }
 
     pub async fn post_json(&self, url: &str, headers: HeaderMap, body: &Value) -> Result<Answer, String> {

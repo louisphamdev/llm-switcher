@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const BIN = process.env.LLM_SWITCHER_PARITY_BIN || path.join(ROOT, 'rust', 'target', 'debug', 'examples', 'parity');
+const BIN = process.env.LLM_SWITCHER_PARITY_BIN || path.join(ROOT, 'rust', 'target', 'debug', 'examples', process.platform === 'win32' ? 'parity.exe' : 'parity');
 export const skip = !fs.existsSync(BIN) && 'the Rust example "parity" is not built';
 
 // Seeded, so a failure repeats.

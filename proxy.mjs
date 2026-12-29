@@ -55,16 +55,6 @@ function logGoalCheck(entry) {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uiHtmlPath = path.join(__dirname, 'ui.html');
 
-// Avoid network conflicts: keep localhost / 127.0.0.1 out of external proxies (RTK, Headroom, VPN)
-const currentNoProxy = process.env.NO_PROXY || process.env.no_proxy || '';
-const localHosts = ['127.0.0.1', 'localhost'];
-const existingNoProxy = currentNoProxy.split(',').map(s => s.trim().toLowerCase());
-const missingNoProxy = localHosts.filter(h => !existingNoProxy.includes(h));
-if (missingNoProxy.length > 0) {
-  process.env.NO_PROXY = currentNoProxy ? `${currentNoProxy},${missingNoProxy.join(',')}` : missingNoProxy.join(',');
-  process.env.no_proxy = process.env.NO_PROXY;
-}
-
 // Fixed port for the process lifetime: changing "port" in config.json at runtime has no effect
 // env.cmd / flags would point at a port the server is not listening on.
 const PORT = resolvePort();
@@ -1713,6 +1703,9 @@ function geminiSafeTools(tools) {
 // Bifrost on the WS transport. intact speaks HTTP and keeps no WS state, so the turn goes to
 // /responses as one streamed request with the whole conversation, and each SSE event goes back to
 // Codex as one text frame, unchanged.
+// incomplete: the model reached its output limit or a filter stopped it.
+const WS_TERMINAL = new Set(['response.completed', 'response.incomplete', 'response.failed']);
+
 async function wsBifrostTurn({ socket, payload, req, ac, history, input, profile, profileKey, mappedModel }) {
   const started = Date.now();
   const log = (extra) => logInspection({
@@ -1746,7 +1739,7 @@ async function wsBifrostTurn({ socket, payload, req, ac, history, input, profile
   // With store:false the backend sends response.completed with an empty output; the items of the
   // turn come only in response.output_item.done, and the next turn must replay them.
   const items = [];
-  let ended = false; // a response.completed or response.failed reached Codex
+  let ended = null; // the response of the terminal event that reached Codex
   let streamError = null;
   const decoder = new TextDecoder();
   let pending = '';
@@ -1765,7 +1758,7 @@ async function wsBifrostTurn({ socket, payload, req, ac, history, input, profile
         try { event = JSON.parse(data); } catch { continue; }
         if (event.type === 'response.output_item.done' && event.item) items.push(event.item);
         if (event.type === 'response.completed') completed = event.response;
-        if (event.type === 'response.completed' || event.type === 'response.failed') ended = true;
+        if (WS_TERMINAL.has(event.type)) ended = event.response || {};
         if (!socket.writable) continue;
         socket.write(encodeWsFrame(data));
         await drained(socket, ac.signal);
@@ -1784,7 +1777,7 @@ async function wsBifrostTurn({ socket, payload, req, ac, history, input, profile
     const output = Array.isArray(completed.output) && completed.output.length ? completed.output : items;
     rememberWsTurn(history, { ...completed, output }, input);
   }
-  const usage = completed?.usage || {};
+  const usage = ended?.usage || {};
   log({
     status: streamError ? 502 : 200,
     tokens: { prompt: usage.input_tokens || 0, completion: usage.output_tokens || 0 },
@@ -2009,6 +2002,7 @@ server.on('upgrade', (req, socket) => {
   const abortTurns = () => { for (const ac of turns) ac.abort(); };
 
   const handleMessage = (msg) => {
+    if (!msg) return; // JSON.parse also gives null
     if (msg.type === 'response.create') {
       const ac = new AbortController();
       turns.add(ac);

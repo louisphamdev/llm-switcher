@@ -104,7 +104,7 @@ impl Gateway {
 }
 
 pub fn run(args: &Args) -> i32 {
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().thread_stack_size(js::STACK).build() {
         Ok(runtime) => runtime,
         Err(error) => {
             warn!("[llm-switcher:ERROR] cannot start: {error}");

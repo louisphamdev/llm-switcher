@@ -20,7 +20,7 @@ use super::request::{self, TOKEN_HEADER, header, out_format, out_name};
 use super::{Gateway, codeassist, store, websocket, windows};
 use crate::formats::ClientFormat;
 use crate::js;
-use crate::net::{full, serve_until};
+use crate::net::{MAX_HEADERS, full, percent_decode, serve_until};
 
 pub async fn serve(gateway: Arc<Gateway>, stream: TcpStream, leaving: watch::Receiver<bool>) {
     let _ = stream.set_nodelay(true);
@@ -29,7 +29,7 @@ pub async fn serve(gateway: Arc<Gateway>, stream: TcpStream, leaving: watch::Rec
         async move { Ok::<_, Infallible>(route(&gateway, request).await) }
     });
     let mut http = hyper::server::conn::http1::Builder::new();
-    http.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(60)).max_headers(200);
+    http.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(60)).max_headers(MAX_HEADERS);
     // An error here is a client that left or sent no HTTP. The turn that it cut is in the request log.
     let _ = serve_until(http.serve_connection(TokioIo::new(stream), service).with_upgrades(), leaving).await;
 }
@@ -230,16 +230,6 @@ async fn logs(gateway: &Gateway, parts: Parts, body: Incoming, path: &str) -> Re
             json_reply(404, &json!({ "error": { "message": format!("Not found: {} {path}", parts.method) } }))
         }
     }
-}
-
-fn percent_decode(text: &str) -> String {
-    let (bytes, mut out, mut i) = (text.as_bytes(), Vec::with_capacity(text.len()), 0);
-    while i < bytes.len() {
-        let hex = bytes.get(i + 1..i + 3).filter(|_| bytes[i] == b'%').and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
-        out.push(hex.unwrap_or(bytes[i]));
-        i += if hex.is_some() { 3 } else { 1 };
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl Gateway {

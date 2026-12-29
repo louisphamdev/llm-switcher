@@ -419,7 +419,9 @@ async fn forward_as_is(mut turn: Turn, mut payload: Value, ready: Result<Target,
         if ok {
             return turn.succeed(entry);
         }
-        entry["error"] = js::head16(&String::from_utf8_lossy(&error), 300).into();
+        if !error.is_empty() {
+            entry["error"] = js::head16(&String::from_utf8_lossy(&error), 300).into();
+        }
         turn.end(entry);
     };
     spawn_for(relay, watcher);

@@ -40,7 +40,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use self::capture::{Capture, Exchange, WsCapture};
 use crate::args::{Args, parse_port};
 use crate::config::derive_active_tools;
-use crate::net::{client_tls, connect_any, serve_until};
+use crate::net::{self, MAX_HEADERS, client_tls, connect_any, serve_until};
+use crate::proxy::Proxy;
 use crate::wsframe::negotiates_deflate;
 
 const IDLE: Duration = Duration::from_secs(120);
@@ -106,6 +107,8 @@ struct Interceptor {
     refused: Mutex<HashSet<String>>,
     acceptor: TlsAcceptor,
     connector: TlsConnector,
+    /// For the requests this process sends to their own host. A tunnel stays direct, as in Node.
+    proxy: Option<Proxy>,
     /// True when the port is free again, and closed when the interceptor stops.
     leaving: watch::Receiver<bool>,
 }
@@ -174,6 +177,7 @@ pub async fn start(options: Options) -> Result<Running, String> {
         refused: Mutex::default(),
         acceptor,
         connector,
+        proxy: Proxy::from_env()?,
         leaving,
     });
     let listener = TcpListener::bind(("127.0.0.1", this.port)).await.map_err(|e| format!("cannot listen on {}: {e}", this.port))?;
@@ -253,7 +257,7 @@ fn closing(status: u16) -> Answer {
 
 fn http1() -> hyper::server::conn::http1::Builder {
     let mut builder = hyper::server::conn::http1::Builder::new();
-    builder.timer(TokioTimer::new()).header_read_timeout(HEADER_TIMEOUT).preserve_header_case(true).max_headers(200);
+    builder.timer(TokioTimer::new()).header_read_timeout(HEADER_TIMEOUT).preserve_header_case(true).max_headers(MAX_HEADERS);
     builder
 }
 
@@ -460,11 +464,10 @@ impl Interceptor {
             stream.set_nodelay(true)?;
             return Ok(Box::new(stream));
         }
-        let addresses: Vec<SocketAddr> = match self.resolve.iter().find(|(h, _)| h == host) {
-            Some((_, address)) => vec![*address],
-            None => tokio::net::lookup_host((host, 443)).await?.collect(),
+        let Some((_, address)) = self.resolve.iter().find(|(h, _)| h == host) else {
+            return Ok(Box::new(net::secure(self.proxy.as_ref(), &self.connector, host, 443, IDLE).await?));
         };
-        let stream = connect_any(&addresses, IDLE).await?;
+        let stream = connect_any(&[*address], IDLE).await?;
         let name = ServerName::try_from(host.to_owned()).map_err(std::io::Error::other)?;
         let shaken = tokio::time::timeout(IDLE, self.connector.connect(name, stream)).await;
         Ok(Box::new(shaken.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake timed out"))??))
@@ -502,7 +505,7 @@ impl Interceptor {
         }
 
         let (mut sender, connection) =
-            hyper::client::conn::http1::Builder::new().preserve_header_case(true).max_headers(200).handshake(TokioIo::new(stream)).await?;
+            hyper::client::conn::http1::Builder::new().preserve_header_case(true).max_headers(MAX_HEADERS).handshake(TokioIo::new(stream)).await?;
         tokio::spawn(async move {
             let _ = connection.with_upgrades().await;
         });

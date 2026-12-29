@@ -1,15 +1,19 @@
 // A gateway keeps every open session, so nothing on its disk or in one request may stop it.
+import './own-certs.mjs';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { runsRust, spawnGateway } from './gateway-process.mjs';
 import { stopChild, pidsNaming, reapDir, reapDirSync, onAbnormalExit } from './helpers.mjs';
+import { openResponsesWs } from './ws-client.mjs';
 
 const POSIX = process.platform !== 'win32';
+const CERTS = process.env.LLM_SWITCHER_BLINDFOLD_CERTS;
 const made = [];
 after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
 
@@ -28,7 +32,7 @@ async function until(check, ms = 10000) {
   throw new Error('timed out');
 }
 
-async function fixture(t, { files = {}, env = {} } = {}) {
+async function fixture(t, { files = {}, env = {}, answer = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmsw-robust-'));
   made.push(dir);
   const seen = [];
@@ -37,6 +41,7 @@ async function fixture(t, { files = {}, env = {} } = {}) {
     req.on('data', c => { raw += c; });
     req.on('end', () => {
       seen.push({ url: req.url, headers: req.headers, body: raw ? JSON.parse(raw) : null });
+      if (answer && req.method === 'POST') return answer(req, res);
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(req.method === 'GET'
         ? { data: [{ id: 'm', context_length: 200000, max_output_tokens: 1000 }] }
@@ -73,7 +78,7 @@ async function fixture(t, { files = {}, env = {} } = {}) {
   await until(async () => (await fetch(at('/health')).catch(() => null))?.ok);
   const ask = (body, p = '/v1/messages') => fetch(at(p), { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'claude-opus-4-6', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }], ...body }) });
-  return { dir, cfgPath, config, child, seen, ask, at, log: () => log };
+  return { port, dir, cfgPath, config, child, seen, ask, at, log: () => log };
 }
 
 test('a key with a line break and a base URL with a slash too many still work', async (t) => {
@@ -106,12 +111,56 @@ test('a tool schema whose definitions name each other does not stop the gateway'
   assert.equal(f.child.exitCode, null);
 });
 
-test('a config of an older release that appears while the gateway runs does not stop its requests', { skip: !runsRust ? 'the Node gateway migrates in its own process' : !POSIX && 'posix' }, async (t) => {
+test('a schema and a tool result with 500 levels reach the upstream whole', async (t) => {
+  const f = await fixture(t);
+  let input_schema = { type: 'string' }, content = 'x';
+  for (let i = 0; i < 250; i++) input_schema = { type: 'object', properties: { a: input_schema } };
+  for (let i = 0; i < 250; i++) content = [{ type: 'tool_result', tool_use_id: 'a', content }];
+  const r = await f.ask({ tools: [{ name: 't', description: 'd', input_schema }], messages: [{ role: 'user', content }] });
+  assert.equal(r.status, 200, await r.text());
+  const sent = JSON.stringify(f.seen.find(s => s.url.endsWith('/chat/completions')).body.tools[0].function.parameters);
+  assert.equal(sent.split('"properties"').length - 1, 250);
+});
+
+// A deeper body than the stack can hold would end the whole process, not this one request.
+test('a body with 100,000 levels does not stop the gateway', async (t) => {
+  const f = await fixture(t);
+  const r = await fetch(f.at('/v1/messages'), { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: `{"model":"claude-opus-4-6","messages":[{"role":"user","content":${'['.repeat(100_000)}${']'.repeat(100_000)}}]}` });
+  await r.text();
+  assert.equal((await f.ask({})).status, 200);
+  assert.equal(f.child.exitCode, null);
+});
+
+test('an upstream that switches protocols is an error for the client', async (t) => {
+  const f = await fixture(t, { answer: req => req.socket.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n') });
+  const r = await f.ask({});
+  assert.equal(r.status, 502, await r.text());
+});
+
+test('a WebSocket message of any JSON type does not stop the gateway', async (t) => {
+  const f = await fixture(t);
+  const ws = await openResponsesWs(f.port);
+  t.after(ws.close);
+  for (const message of [null, 5, 'x', [], { type: 5 }, { type: 'session.update' }]) ws.send(message);
+  await until(() => ws.messages.some(m => m.type === 'session.updated'));
+  assert.equal((await f.ask({})).status, 200);
+});
+
+test('a request with 500 headers is served', async (t) => {
+  const f = await fixture(t);
+  const headers = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`x-h${i}`, 'v']));
+  const r = await fetch(f.at('/health'), { headers });
+  assert.equal(r.status, 200);
+});
+
+test('a config of an older release that appears while the gateway runs does not stop its requests', { skip: !runsRust && 'the Node gateway migrates in its own process' }, async (t) => {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'llmsw-node-'));
   made.push(bin);
   const slowNode = path.join(bin, 'node');
   fs.writeFileSync(slowNode, `#!/bin/sh\n[ "$2" = migrate ] && sleep 3\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 });
-  const f = await fixture(t, { env: { LLM_SWITCHER_NODE: slowNode } });
+  // Windows cannot start a shell script as a program: there, the migration runs at its own speed.
+  const f = await fixture(t, { env: POSIX ? { LLM_SWITCHER_NODE: slowNode } : {} });
   // The admin worker can migrate the file first, and then the slow Node still sleeps when the gateway stops.
   t.after(() => reapDir(bin));
   const { activeProfiles, ...older } = f.config;
@@ -125,6 +174,84 @@ test('a config of an older release that appears while the gateway runs does not 
   const migrated = await until(() => { const c = JSON.parse(fs.readFileSync(f.cfgPath, 'utf8')); return !('activeProfile' in c) && c; });
   assert.equal(migrated.activeProfiles.claude, 'p');
   assert.equal((await f.ask({})).status, 200);
+});
+
+// A proxy that sends every CONNECT to one local port and records what it was asked for.
+async function connectProxy(t, port) {
+  const asked = [];
+  const proxy = http.createServer((req, res) => { asked.push(`plain ${req.url}`); res.writeHead(500).end(); });
+  proxy.on('connect', (req, client, head) => {
+    asked.push(`${req.url} ${req.headers['proxy-authorization']}`);
+    const up = net.connect(port(), '127.0.0.1', () => { client.write('HTTP/1.1 200 Connection Established\r\n\r\n'); if (head.length) up.write(head); up.pipe(client).pipe(up); });
+    client.on('error', () => up.destroy());
+    up.on('error', () => client.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n'));
+  });
+  const at = await listen(proxy);
+  t.after(() => { proxy.closeAllConnections?.(); proxy.close(); });
+  const url = `http://us%40er:pa%3Ass@127.0.0.1:${at}`;
+  // The start of a gateway reads the official model lists through the proxy too.
+  const upstreamCalls = () => asked.filter(a => !/^api\.(anthropic|openai)\.com:443 /.test(a));
+  return { asked, upstreamCalls, env: { HTTP_PROXY: url, HTTPS_PROXY: url, http_proxy: url, https_proxy: url, NO_PROXY: '', no_proxy: '' } };
+}
+const [major, minor] = process.versions.node.split('.').map(Number);
+const noProxySupport = !runsRust && !(major > 24 || (major === 24 && minor >= 5) || (major === 22 && minor >= 21)) && 'this Node.js has no NODE_USE_ENV_PROXY';
+const toUpstream = (f, baseURL) => {
+  f.config.profiles.p.baseURL = baseURL;
+  fs.writeFileSync(`${f.cfgPath}.new`, JSON.stringify(f.config), { mode: 0o600 });
+  fs.renameSync(`${f.cfgPath}.new`, f.cfgPath);
+};
+
+test('NODE_USE_ENV_PROXY sends the calls to an upstream through the proxy, but not the local ones', { skip: noProxySupport }, async (t) => {
+  let port = 0;
+  const proxy = await connectProxy(t, () => port);
+  const f = await fixture(t, { env: { ...proxy.env, NODE_USE_ENV_PROXY: '1' } });
+  port = Number(new URL(f.config.profiles.p.baseURL).port);
+  assert.equal((await f.ask({})).status, 200);
+  assert.deepEqual(proxy.upstreamCalls(), [], 'a local upstream is reached directly');
+  // The admin API too: with the Rust gateway it runs in a process of its own.
+  const token = fs.readFileSync(path.join(f.dir, 'admin.token'), 'utf8').trim();
+  const models = (baseURL) => fetch(f.at('/api/fetch-models'), { method: 'POST', headers: { 'content-type': 'application/json', 'x-llm-switcher-token': token }, body: JSON.stringify({ baseURL, apiKey: 'k' }) }).then(r => r.json());
+  assert.deepEqual((await models(f.config.profiles.p.baseURL)).models, ['m']);
+  assert.deepEqual(proxy.upstreamCalls(), []);
+
+  f.seen.length = 0;
+  toUpstream(f, 'http://upstream.invalid/v1');
+  assert.equal((await f.ask({})).status, 200, f.log());
+  assert.ok(f.seen.some(s => s.url === '/v1/chat/completions'));
+  const basic = `Basic ${Buffer.from('us@er:pa:ss').toString('base64')}`;
+  const calls = proxy.upstreamCalls();
+  assert.ok(calls.length > 0 && calls.every(a => a === `upstream.invalid:80 ${basic}`), calls.join());
+  assert.equal(f.seen.some(s => s.headers['proxy-authorization']), false, 'the upstream never gets the password of the proxy');
+  assert.deepEqual((await models('http://upstream.invalid/v1')).models, ['m']);
+});
+
+test('an HTTPS upstream works through the proxy, and a proxy that refuses is an error for the client', { skip: noProxySupport }, async (t) => {
+  let port = 0;
+  const proxy = await connectProxy(t, () => port);
+  const f = await fixture(t, { env: { ...proxy.env, NODE_USE_ENV_PROXY: '1', NODE_EXTRA_CA_CERTS: path.join(CERTS, 'ca.pem') } });
+  const secure = https.createServer({ key: fs.readFileSync(path.join(CERTS, 'leaf.key')), cert: fs.readFileSync(path.join(CERTS, 'leaf.pem')) }, (req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'over TLS' }, finish_reason: 'stop' }] }));
+  });
+  port = await listen(secure);
+  t.after(() => { secure.closeAllConnections?.(); secure.close(); });
+  toUpstream(f, 'https://chatgpt.com/v1');
+  const answer = await f.ask({});
+  assert.equal(answer.status, 200, f.log());
+  assert.equal((await answer.json()).content[0].text, 'over TLS');
+  assert.match(proxy.upstreamCalls().join(), /^chatgpt\.com:443 Basic /);
+  port = 9;   // nothing listens there, so the proxy answers 502
+  toUpstream(f, 'https://other.invalid/v1');
+  assert.equal((await f.ask({})).status, 502);
+});
+
+test('without NODE_USE_ENV_PROXY the proxy variables do nothing', async (t) => {
+  const proxy = await connectProxy(t, () => 9);
+  const f = await fixture(t, { env: { ...proxy.env, NODE_USE_ENV_PROXY: '', NODE_OPTIONS: '' } });
+  toUpstream(f, 'http://upstream.invalid/v1');
+  assert.equal((await f.ask({})).status, 502);
+  assert.deepEqual(proxy.asked, []);
 });
 
 test('a token file that every user can read is closed at the start', { skip: !POSIX && 'posix' }, async (t) => {

@@ -71,6 +71,15 @@ install -D -m 755 rust/target/x86_64-unknown-linux-musl/release/llm-switcher bin
 node switch.mjs service install
 ```
 
+On Windows, the file of a running program cannot be replaced, but it can be renamed:
+
+```powershell
+New-Item -ItemType Directory -Force bin
+if (Test-Path bin\llm-switcher.exe) { Move-Item -Force bin\llm-switcher.exe bin\llm-switcher.old.exe }
+Copy-Item rust\target\release\llm-switcher.exe bin\llm-switcher.exe
+node switch.mjs service install
+```
+
 A restart cuts the open requests of every client. To go back, delete `bin/llm-switcher` and install the service again.
 
 The dashboard update pulls the JavaScript files and not the binary. Build and copy the binary again after an update that changes `rust/`.
@@ -82,7 +91,7 @@ An update restarts the Rust gateway only when `bin/llm-switcher` changed. The Ja
 - The goal check sends no contract-lab trace header.
 - A Bifrost WebSocket event that is not JSON ends the turn as a stream error.
 - A `model` that is not a string is refused: 400, or `response.failed` on the WebSocket.
+- JSON nested deeper than 2,000 levels is refused. The limit protects the stack. The Node gateway stops at the size of its stack.
 - The contract version stamp is the crate version and the modification time of the binary.
-- JSON nested deeper than 127 levels is refused. The limit protects the stack.
 - A Codex WebSocket with more than 32 turns in the queue is closed with code 1013.
 - An answer of more than 256 MB, or one stream event of more than 64 MB, ends as an error.

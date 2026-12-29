@@ -85,6 +85,15 @@ function startUpstream() {
         res.write(`event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_cut', status: 'in_progress' } })}\n\n`);
         return setTimeout(() => res.socket.destroy(), 50);
       }
+      if (req.method === 'GET' && req.url.startsWith('/cshort/v1/models/')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ bifrost_ua: 'codex_cli_rs/' }));
+      }
+      if (req.url.startsWith('/cshort/v1/responses')) {
+        // The model reached its output limit: response.incomplete is the last event.
+        const response = { id: 'resp_short', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [], usage: { input_tokens: 6, output_tokens: 2 } };
+        return sse(res, [{ type: 'response.created', response: { id: 'resp_short', status: 'in_progress' } }, { type: 'response.incomplete', response }]);
+      }
       if (req.method === 'GET' && req.url.startsWith('/broken/v1/models/')) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ bifrost_ua: 'antigravity/cli/' }));
@@ -198,6 +207,7 @@ before(async () => {
       agynf: { name: 'agy lookup 404', mode: 'convert', tool: 'agy', outFormat: 'openai-chat', baseURL: `${base}/nf/v1`, apiKey: 'sk-nf', defaultModels: { main: 'antigravity/*' } },
       agyg: { name: 'agy broken stream', mode: 'convert', tool: 'agy', outFormat: 'openai-chat', baseURL: `${base}/broken/v1`, apiKey: 'sk-broken', defaultModels: { main: 'antigravity/*' } },
       cdxcut: { name: 'codex cut stream', mode: 'convert', tool: 'codex', outFormat: 'openai-chat', baseURL: `${base}/cbroken/v1`, apiKey: 'sk-cut', defaultModels: { main: 'codex/gpt-5.5' } },
+      cdxshort: { name: 'codex output limit', mode: 'convert', tool: 'codex', outFormat: 'openai-chat', baseURL: `${base}/cshort/v1`, apiKey: 'sk-short', defaultModels: { main: 'codex/gpt-5.5' } },
       cdx: { name: 'codex on intact', mode: 'convert', tool: 'codex', outFormat: 'openai-chat', baseURL: `${base}/intact/v1`, apiKey: 'sk-intact', defaultModels: { main: 'codex/gpt-5.5' } }
     }
   };
@@ -632,6 +642,28 @@ test('a Codex WS Bifrost stream cut before its end still ends the turn with resp
     for (let i = 0; i < 150 && !ws.messages.some(m => m.type === 'response.failed'); i++) await new Promise(r => setTimeout(r, 30));
     assert.ok(ws.messages.some(m => m.type === 'response.created' && m.response.id === 'resp_cut'), 'the events before the cut reach Codex');
     assert.ok(ws.messages.some(m => m.type === 'response.failed'), `no terminal event: ${JSON.stringify(ws.messages).slice(0, 300)}`);
+  } finally {
+    ws.close();
+  }
+});
+
+test('response.incomplete ends a Codex WS Bifrost turn, and nothing follows it', async () => {
+  const ws = await openResponsesWs(proxyPort, { 'User-Agent': CODEX_UA, 'x-llm-profile': 'cdxshort' });
+  try {
+    ws.send({ type: 'response.create', model: 'gpt-5.5', input: 'hi' });
+    // The log entry comes after the last event of the turn.
+    const token = fs.readFileSync(path.join(tmpDir, 'admin.token'), 'utf8').trim();
+    let entry;
+    for (let i = 0; i < 100 && !entry; i++) {
+      await new Promise(r => setTimeout(r, 30));
+      const { logs } = await (await fetch(url('/api/logs'), { headers: { 'x-llm-switcher-token': token } })).json();
+      entry = logs.find(l => l.profile === 'cdxshort');
+    }
+    await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(ws.messages.map(m => m.type), ['response.created', 'response.incomplete'], 'a second response would answer the next turn');
+    assert.equal(entry.status, 200);
+    assert.equal(entry.error, undefined);
+    assert.deepEqual(entry.tokens, { prompt: 6, completion: 2 });
   } finally {
     ws.close();
   }

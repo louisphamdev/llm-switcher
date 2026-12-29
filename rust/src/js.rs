@@ -85,16 +85,53 @@ pub fn to_json(v: &Value) -> String {
     String::from_utf8(out).expect("serde_json writes UTF-8")
 }
 
+/// serde_json itself stops at 127 levels, and Node takes more. Every walk over a value recurses, so
+/// the depth has a limit that `STACK` holds: a stack that overflows ends the whole gateway.
+const MAX_DEPTH: usize = 2000;
+/// For each thread that touches a JSON value. The system gives memory only for the part in use.
+pub const STACK: usize = 64 * 1024 * 1024;
+
+fn from_slice(data: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(data).or_else(|err| {
+        if !(128..=MAX_DEPTH).contains(&depth(data)) {
+            return Err(err);
+        }
+        let mut deep = serde_json::Deserializer::from_slice(data);
+        deep.disable_recursion_limit();
+        let value = serde::Deserialize::deserialize(&mut deep)?;
+        deep.end().map(|()| value)
+    })
+}
+
+/// The most arrays and objects that are open at once.
+fn depth(data: &[u8]) -> usize {
+    let (mut open, mut most, mut in_string, mut escaped) = (0usize, 0, false, false);
+    for byte in data {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            b'[' | b'{' if !in_string => {
+                open += 1;
+                most = most.max(open);
+            }
+            b']' | b'}' if !in_string => open = open.saturating_sub(1),
+            _ => {}
+        }
+    }
+    most
+}
+
 /// `JSON.parse` of the text. A client can cut a string inside a character: Node reads a broken byte as
 /// U+FFFD and accepts half of a surrogate pair. serde_json refuses both, so both become U+FFFD here.
 pub fn parse(data: &[u8]) -> Result<Value, String> {
-    serde_json::from_slice(data).or_else(|err| {
+    from_slice(data).or_else(|err| {
         let text = String::from_utf8_lossy(data);
         let patched = replace_lone_surrogates(text.as_bytes());
         if patched.is_none() && matches!(text, std::borrow::Cow::Borrowed(_)) {
             return Err(err.to_string());
         }
-        serde_json::from_slice(patched.as_deref().unwrap_or(text.as_bytes())).map_err(|e| e.to_string())
+        from_slice(patched.as_deref().unwrap_or(text.as_bytes())).map_err(|e| e.to_string())
     })
 }
 
@@ -193,6 +230,15 @@ mod tests {
     fn half_an_emoji_does_not_refuse_the_body() {
         assert_eq!(parse(br#"{"a":"x\ud83d","b":"\ud83d\ude00","c":"\\ud83d"}"#).unwrap(), json!({"a": "x\u{fffd}", "b": "😀", "c": "\\ud83d"}));
         assert!(parse(b"{\"a\":").is_err());
+    }
+
+    #[test]
+    fn a_value_may_be_deeper_than_serde_json_allows_but_not_without_limit() {
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        assert_eq!(to_json(&parse(nested(500).as_bytes()).unwrap()), nested(500));
+        assert!(parse(nested(MAX_DEPTH + 1).as_bytes()).is_err());
+        assert!(parse(format!("{} x", nested(500)).as_bytes()).is_err());
+        assert_eq!(depth(br#"{"a":"[[\"[","b":[1]}"#), 2);
     }
 
     #[test]

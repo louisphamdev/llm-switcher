@@ -16,6 +16,7 @@ pub mod formats;
 pub mod gateway;
 pub mod js;
 pub mod net;
+pub mod proxy;
 pub mod sse;
 pub mod toolvocab;
 pub mod wsframe;

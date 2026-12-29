@@ -371,7 +371,7 @@ impl Session {
         turn.streaming = true;
 
         // With store:false the response at the end has no output; its items came as events before.
-        let (mut items, mut completed, mut ended) = (Vec::new(), None, false);
+        let (mut items, mut completed, mut ended) = (Vec::new(), false, None);
         let (mut reader, mut events) = (sse::Reader::default(), Vec::new());
         let error = loop {
             let (read, last) = match answer.chunk().await {
@@ -384,8 +384,9 @@ impl Session {
                 write_ws_frame(&mut out, 1, js::to_json(&event).as_bytes());
                 match js::text(&event["type"]) {
                     "response.output_item.done" if js::truthy(&event["item"]) => items.push(event["item"].clone()),
-                    "response.completed" => (completed, ended) = (Some(event["response"].clone()), true),
-                    "response.failed" => ended = true,
+                    kind @ ("response.completed" | "response.incomplete" | "response.failed") => {
+                        (completed, ended) = (kind == "response.completed", Some(event["response"].clone()));
+                    }
                     _ => {}
                 }
             }
@@ -396,15 +397,17 @@ impl Session {
                 break read.err().map(|e| format!("stream interrupted: {e}"));
             }
         };
-        let error = error.or_else(|| (!ended).then(|| "the Bifrost stream ended before response.completed".into()));
-        if let (false, Some(error)) = (ended, &error) {
+        let error = error.or_else(|| ended.is_none().then(|| "the Bifrost stream ended before response.completed".into()));
+        if let (None, Some(error)) = (&ended, &error) {
             self.failed(model, error, "server_error").await;
         }
         let mut entry = json!({ "status": if error.is_some() { 502 } else { 200 } });
-        if let Some(completed) = completed {
-            let output = completed["output"].as_array().filter(|o| !o.is_empty()).cloned().unwrap_or(items);
-            self.remember(&completed, &output.into(), input);
-            entry["tokens"] = usage(js::number(&completed["usage"]["input_tokens"]).max(0.0), js::number(&completed["usage"]["output_tokens"]).max(0.0));
+        if let Some(response) = ended {
+            entry["tokens"] = usage(js::number(&response["usage"]["input_tokens"]).max(0.0), js::number(&response["usage"]["output_tokens"]).max(0.0));
+            if completed {
+                let output = response["output"].as_array().filter(|o| !o.is_empty()).cloned().unwrap_or(items);
+                self.remember(&response, &output.into(), input);
+            }
         }
         if let Some(error) = error {
             entry["error"] = error.into();

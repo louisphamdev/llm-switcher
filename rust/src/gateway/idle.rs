@@ -393,13 +393,20 @@ impl Cache {
             }
             Err(()) => warn("cache-read-failed"),
         }
-        let _ = std::fs::remove_file(self.file(key));
+        self.delete(key);
         None
     }
 
     pub fn remove(&self, key: &str) {
         let _one = self.files.lock().unwrap();
-        let _ = std::fs::remove_file(self.file(key));
+        self.delete(key);
+    }
+
+    /// The caller holds `files`. A linked directory is not ours, so nothing in its target is deleted.
+    fn delete(&self, key: &str) {
+        if std::fs::symlink_metadata(&self.dir).is_ok_and(|d| d.is_dir()) {
+            let _ = std::fs::remove_file(self.file(key));
+        }
     }
 
     fn save(&self, record: &Value, policy: &Policy) -> bool {
@@ -456,7 +463,7 @@ impl Cache {
         for (seen, key) in live.iter().take(live.len().saturating_sub(MAX_RECORDS)) {
             let _one = self.files.lock().unwrap();
             if self.read(key).ok().flatten().is_some_and(|r| js::number(&r["seenAt"]) == *seen) {
-                let _ = std::fs::remove_file(self.file(key));
+                self.delete(key);
             }
         }
     }
@@ -552,6 +559,32 @@ mod tests {
         let mut other = items.clone();
         other[0]["content"] = "another task".into();
         assert!(cache.visit(&key, &other, &on()).history.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_linked_cache_directory_never_loses_a_file_of_its_target() {
+        let dir = std::env::temp_dir().join(format!("idle-link-{}", js::uuid()));
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let cache = Cache::new(&dir);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &cache.dir).unwrap();
+        // A junction needs no privilege, unlike a symlink.
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&cache.dir).arg(&outside).output().unwrap().status.success());
+        let key = "a".repeat(64);
+        let external = outside.join(format!("{key}.json"));
+        std::fs::write(&external, "{}").unwrap();
+
+        assert!(cache.load(&key, &on()).is_none());
+        assert!(external.exists(), "load");
+        cache.remove(&key);
+        assert!(external.exists(), "remove");
+        cache.prune(&on());
+        assert!(external.exists(), "prune");
+
+        std::fs::remove_file(&cache.dir).or_else(|_| std::fs::remove_dir(&cache.dir)).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

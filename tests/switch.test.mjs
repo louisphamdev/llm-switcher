@@ -410,6 +410,28 @@ test('bare switch off during collision writes both new keys as null, clears laun
   assert.equal(up, false, 'the gateway was stopped');
 });
 
+// The list of listening processes can fail for a moment on a busy machine.
+const failFirstPortList = {
+  NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(`
+    const cp = (await import('node:child_process')).default;
+    const real = cp.execFileSync;
+    let failed = false;
+    cp.execFileSync = (cmd, ...rest) => {
+      if (!failed && (cmd === 'netstat' || cmd === 'lsof')) { failed = true; throw new Error('busy'); }
+      return real(cmd, ...rest);
+    };
+    (await import('node:module')).syncBuiltinESMExports();
+  `)}`
+};
+
+test('switch off tries again when it could not find the process of the gateway', async (t) => {
+  const ws = await collisionWs(t);
+  await startGateway(t, ws.dir, ws.cfgPath, ws.port);
+  const r = await run(ws, ['off'], { env: failFirstPortList });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  await assert.rejects(fetch(`http://127.0.0.1:${ws.port}/health`), 'the gateway was stopped');
+});
+
 test('R7b: during collision, switch off codex writes only activeProfiles.codex=null, empties env-codex.sh, and keeps old pointer keys byte-equal', async (t) => {
   const ws = await collisionWs(t);
   const before = readCfg(ws);

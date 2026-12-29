@@ -14,6 +14,20 @@ import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildCerts, writeLeaf } from './blindfold/certs.mjs';
 
+// Avoid network conflicts: keep localhost / 127.0.0.1 out of external proxies (RTK, Headroom, VPN)
+const currentNoProxy = process.env.NO_PROXY || process.env.no_proxy || '';
+const localHosts = ['127.0.0.1', 'localhost'];
+const existingNoProxy = currentNoProxy.split(',').map(s => s.trim().toLowerCase());
+const missingNoProxy = localHosts.filter(h => !existingNoProxy.includes(h));
+if (missingNoProxy.length > 0) {
+  process.env.NO_PROXY = currentNoProxy ? `${currentNoProxy},${missingNoProxy.join(',')}` : missingNoProxy.join(',');
+  process.env.no_proxy = process.env.NO_PROXY;
+}
+
+// With NODE_USE_ENV_PROXY=1 the global agent reads the proxy variables once, before the lines above.
+// This one never uses a proxy: it is for the processes of this program on this machine.
+export const localAgent = new http.Agent({ keepAlive: true, scheduling: 'lifo', timeout: 5000 });
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const ROOT_DIR = __dirname;
@@ -1725,7 +1739,7 @@ function getJson(port, pathname, timeoutMs = 3000) {
     // A listener that never answers can be a hung gateway of ours; the caller must not call it foreign.
     // The socket timeout restarts on every byte, so the whole probe also has a deadline.
     const deadline = setTimeout(() => done({ state: 'silent' }), timeoutMs);
-    const req = http.get({ host: '127.0.0.1', port, path: pathname, timeout: timeoutMs }, res => {
+    const req = http.get({ agent: localAgent, host: '127.0.0.1', port, path: pathname, timeout: timeoutMs }, res => {
       let data = '';
       res.setEncoding('utf8');
       res.on('data', c => { data += c; if (data.length > 65536) done({ state: 'foreign' }); });
@@ -1963,6 +1977,7 @@ async function postControl(port, pathname, body) {
   if (!token) return null;
   return new Promise((resolve) => {
     const req = http.request({
+      agent: localAgent,
       host: '127.0.0.1',
       port,
       path: pathname,

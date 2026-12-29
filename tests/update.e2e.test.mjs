@@ -83,6 +83,10 @@ async function fixture(t, { registryUrl = 'http://127.0.0.1:9/', env: extraEnv =
   const buildProgram = () => {
     fs.mkdirSync(path.dirname(program), { recursive: true });
     fs.copyFileSync(gatewayProgram, `${program}.new`);
+    // A build has a new time; on Windows a copy keeps the time of its source.
+    fs.utimesSync(`${program}.new`, new Date(), new Date());
+    // Windows does not replace the file of a running program, but it renames that file.
+    if (process.platform === 'win32' && fs.existsSync(program)) fs.renameSync(program, `${program}.${Date.now()}.old`);
     fs.renameSync(`${program}.new`, program);
   };
   if (runsRust) buildProgram();

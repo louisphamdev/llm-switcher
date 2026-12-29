@@ -193,7 +193,11 @@ pub fn upstream_message(text: &str) -> String {
         return message.to_owned();
     }
     let message = [&error["message"], &body["message"]].into_iter().find(|m| js::truthy(m));
-    message.map_or_else(|| text.to_owned(), js::to_string)
+    match message {
+        None => text.to_owned(),
+        Some(Value::String(message)) => message.clone(),
+        Some(other) => js::to_json(other),
+    }
 }
 
 // ---------- a prompt that is too long ----------
@@ -353,5 +357,6 @@ mod tests {
         assert_eq!(upstream_message(r#"{"error":"b"}"#), "b");
         assert_eq!(upstream_message(r#"{"message":"c"}"#), "c");
         assert_eq!(upstream_message("<html>"), "<html>");
+        assert_eq!(upstream_message(r#"{"error":{"message":{"detail":"d"}}}"#), r#"{"detail":"d"}"#);
     }
 }

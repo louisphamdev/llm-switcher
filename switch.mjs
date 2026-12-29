@@ -257,8 +257,13 @@ async function stopProxy(port) {
     serviceStop(svc);
     if (await waitGone()) return 'stopped';
   }
-  for (const pid of listeningPids(port)) if (pid !== process.pid) killPid(pid);
-  return (await waitGone()) ? 'stopped' : 'still-running';
+  // The list of processes or the kill can fail for a moment on a busy machine. Each try needs a new proof.
+  for (let i = 0; i < 3; i++) {
+    for (const pid of listeningPids(port)) if (pid !== process.pid) killPid(pid);
+    if (await waitGone()) return 'stopped';
+    if ((await probeGateway(port)) !== 'ours') break;
+  }
+  return 'still-running';
 }
 
 async function changePort(newPortStr) {

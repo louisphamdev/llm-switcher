@@ -273,6 +273,32 @@ test('the gateway relay strips Codex credentials and keeps tracing headers', asy
   }
 });
 
+test('a client that asks to close its connection does not break the next request to the gateway', async () => {
+  const seen = [];
+  const stub = http.createServer((req, res) => { seen.push(req.headers.connection); req.resume(); req.on('end', () => res.end('ok')); });
+  const stubPort = await listen(stub);
+  const front = http.createServer((req, res) => relayToGateway(req, res, { host: '127.0.0.1', port: stubPort }));
+  const frontPort = await listen(front);
+  const ask = () => new Promise((resolve, reject) => {
+    const started = Date.now();
+    const s = net.connect(frontPort, '127.0.0.1', () => s.write(`POST ${API_PREFIX}/responses HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}`));
+    let text = '';
+    s.on('data', d => { text += d; });
+    s.on('end', () => resolve({ status: text.split('\r\n')[0], ms: Date.now() - started }));
+    s.on('error', reject);
+  });
+  try {
+    for (let i = 0; i < 4; i++) {
+      const { status, ms } = await ask();
+      assert.equal(status, 'HTTP/1.1 200 OK');
+      assert.ok(ms < 2000, `the connection closed after ${ms} ms`);
+    }
+    assert.ok(!seen.includes('close'), 'the header of one connection must not reach another');
+  } finally {
+    front.close(); stub.close(); stub.closeAllConnections?.();
+  }
+});
+
 test('the gateway relay ends the client response when the gateway dies mid-body', async () => {
   const stub = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('data: partial\n\n'); setTimeout(() => res.socket.destroy(), 50); });
   const stubPort = await listen(stub);

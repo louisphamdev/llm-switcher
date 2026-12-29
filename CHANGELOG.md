@@ -15,6 +15,13 @@
 - **A tool schema whose definitions name each other no longer stops the gateway.** For a Gemini upstream the gateway writes each `$ref` out in place. Two definitions with several references to each other grew without a limit. A schema now stops at 200 levels and 20,000 nodes.
 - **A log that nobody reads no longer stops the gateway.** The process ended with `EPIPE` when the reader of its output went away.
 - **The model lists are saved on Windows while another process reads them.** The rename was refused with `EPERM`, and the list was lost for 10 minutes. The write now falls back to the file in place, as the idle compaction cache does.
+- **The Rust gateway uses the company proxy too.** With `NODE_USE_ENV_PROXY=1` the Node gateway sends its upstream calls through `HTTP_PROXY` and `HTTPS_PROXY`, and the Rust gateway ignored them. Both now follow `NO_PROXY`, and a call to this machine never goes to the proxy: with the variable set, the Node gateway sent its own local probes there.
+- **`switch off` tries again.** When the list of processes or the stop failed once, the command gave up and the gateway kept running. It now tries up to three times, each time with a new proof that the gateway is ours.
+- **A Codex WebSocket message `null` no longer stops the Node gateway.** The gateway ignores the message.
+- **An incomplete Bifrost answer ends its Codex turn.** The gateway did not take `response.incomplete` for the end of a turn, so Codex got a second, failed end after it and the log showed 502.
+- **A client that sends `Connection: close` works through the Node interceptor.** The interceptor passed the header on to its pooled gateway connection, and later requests failed.
+- **The Rust gateway accepts deeply nested JSON.** The limit was 127 levels and is now 2,000.
+- **The Rust gateway deletes nothing through a linked cache directory.** When `idle-compact` was a link to another directory, it refused to read a record there but then deleted the file.
 
 ## Release 1.6.24 — 2026-12-24
 
